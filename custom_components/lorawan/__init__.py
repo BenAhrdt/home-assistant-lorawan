@@ -835,50 +835,56 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up LoRaWAN from a config entry."""
     runtimes = hass.data.setdefault(DOMAIN, {})
     existing_runtime: LoRaWANRuntime | None = runtimes.get(entry.entry_id)
-    if existing_runtime is not None and not existing_runtime.stopped:
-        # HA normally unloads before setting up again.  Keeping this guard makes
-        # a repeated setup idempotent and avoids leaking a second MQTT client.
-        return True
-    if existing_runtime is not None:
-        await existing_runtime.async_stop()
-        runtimes.pop(entry.entry_id, None)
-    if not hass.is_running:
-        configured_profiles = list(entry.data.get(CONF_DOWNLINK_PROFILES) or [])
-        current_default_types = [profile["deviceType"] for profile in BUILTIN_PROFILES]
-        known_default_types = entry.data.get(CONF_KNOWN_DEFAULT_PROFILE_TYPES)
-        restore_defaults = entry.data.get(
-            CONF_RESTORE_DEFAULT_PROFILES_ON_START, True
-        )
-        if restore_defaults:
-            startup_profiles = [
-                profile for profile in configured_profiles if not profile.get("_deleted")
-            ]
-        elif known_default_types is not None:
-            configured_types = {
-                profile.get("deviceType") for profile in configured_profiles
-            }
-            startup_profiles = list(configured_profiles)
-            startup_profiles.extend(
-                {"deviceType": device_type, "_deleted": True}
-                for device_type in current_default_types
-                if device_type not in known_default_types
-                and device_type not in configured_types
-            )
-        else:
-            startup_profiles = configured_profiles
-        if (
-            startup_profiles != configured_profiles
-            or known_default_types != current_default_types
-        ):
-            data = dict(entry.data)
-            data[CONF_DOWNLINK_PROFILES] = startup_profiles
-            data[CONF_KNOWN_DEFAULT_PROFILE_TYPES] = current_default_types
-            hass.config_entries.async_update_entry(entry, data=data)
-    _sync_entry_title(hass, entry)
-    _remove_obsolete_remaining_entities(hass, entry)
-    runtime = LoRaWANRuntime(hass, entry)
-    runtimes[entry.entry_id] = runtime
+    runtime: LoRaWANRuntime | None = existing_runtime
     try:
+        if existing_runtime is not None and not existing_runtime.stopped:
+            # HA normally unloads before setting up again.  Keeping this guard makes
+            # a repeated setup idempotent and avoids leaking a second MQTT client.
+            return True
+        if existing_runtime is not None:
+            await existing_runtime.async_stop()
+            runtimes.pop(entry.entry_id, None)
+            runtime = None
+        if not hass.is_running:
+            configured_profiles = list(entry.data.get(CONF_DOWNLINK_PROFILES) or [])
+            current_default_types = [
+                profile["deviceType"] for profile in BUILTIN_PROFILES
+            ]
+            known_default_types = entry.data.get(CONF_KNOWN_DEFAULT_PROFILE_TYPES)
+            restore_defaults = entry.data.get(
+                CONF_RESTORE_DEFAULT_PROFILES_ON_START, True
+            )
+            if restore_defaults:
+                startup_profiles = [
+                    profile
+                    for profile in configured_profiles
+                    if not profile.get("_deleted")
+                ]
+            elif known_default_types is not None:
+                configured_types = {
+                    profile.get("deviceType") for profile in configured_profiles
+                }
+                startup_profiles = list(configured_profiles)
+                startup_profiles.extend(
+                    {"deviceType": device_type, "_deleted": True}
+                    for device_type in current_default_types
+                    if device_type not in known_default_types
+                    and device_type not in configured_types
+                )
+            else:
+                startup_profiles = configured_profiles
+            if (
+                startup_profiles != configured_profiles
+                or known_default_types != current_default_types
+            ):
+                data = dict(entry.data)
+                data[CONF_DOWNLINK_PROFILES] = startup_profiles
+                data[CONF_KNOWN_DEFAULT_PROFILE_TYPES] = current_default_types
+                hass.config_entries.async_update_entry(entry, data=data)
+        _sync_entry_title(hass, entry)
+        _remove_obsolete_remaining_entities(hass, entry)
+        runtime = LoRaWANRuntime(hass, entry)
+        runtimes[entry.entry_id] = runtime
         await runtime.uplink_scheduler.async_load()
         await runtime.async_start()
         _remove_stale_downlink_entities(hass, entry, runtime)
@@ -900,6 +906,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await _async_cleanup_runtime(runtimes, entry.entry_id, runtime)
         raise
     except Exception as error:
+        _LOGGER.exception(
+            "LoRaWAN setup failed for config entry %s",
+            entry.entry_id,
+        )
         await _async_cleanup_runtime(runtimes, entry.entry_id, runtime)
         if isinstance(error, (ConfigEntryNotReady, ConfigEntryError)):
             raise
@@ -1091,6 +1101,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.exception("Failed to stop LoRaWAN runtime during unload")
     try:
         return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    except Exception:
+        _LOGGER.exception(
+            "Failed to unload LoRaWAN platforms for config entry %s",
+            entry.entry_id,
+        )
+        raise
     finally:
         if runtimes.get(entry.entry_id) is runtime:
             runtimes.pop(entry.entry_id, None)
@@ -1099,9 +1115,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_cleanup_runtime(
     runtimes: dict[str, LoRaWANRuntime],
     entry_id: str,
-    runtime: LoRaWANRuntime,
+    runtime: LoRaWANRuntime | None,
 ) -> None:
     """Stop and remove a partially initialized runtime without masking setup errors."""
+    if runtime is None:
+        runtimes.pop(entry_id, None)
+        return
     try:
         await runtime.async_stop()
     except Exception:

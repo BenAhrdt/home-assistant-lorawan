@@ -286,6 +286,146 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(runtime.stop_count, 1)
                 self.assertNotIn(entry.entry_id, hass.data[DOMAIN])
 
+    async def test_real_runtime_activation_path_setup_unload_and_retry(self):
+        """Exercise the actual runtime through the config-entry lifecycle."""
+        from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+
+        import custom_components.lorawan as integration
+        from custom_components.lorawan import DOMAIN
+        from custom_components.lorawan import runtime as runtime_module
+        from custom_components.lorawan.runtime import LoRaWANRuntime
+
+        loop = asyncio.get_running_loop()
+        clients = []
+        runtimes = []
+
+        class Client:
+            mode = "ok"
+
+            def __init__(self, client_id, callback_api_version=None):
+                self.client_id = client_id
+                self.callback_api_version = callback_api_version
+                self.tls_thread = None
+                self.disconnect_thread = None
+                self.loop_stop_thread = None
+                self.on_connect = None
+                self.on_disconnect = None
+                self.on_message = None
+                clients.append(self)
+
+            def tls_set(self):
+                self.tls_thread = threading.current_thread()
+                if self.mode == "tls_error":
+                    raise ssl.SSLError("invalid CA store")
+
+            def reconnect_delay_set(self, min_delay, max_delay):
+                self.reconnect_delay = (min_delay, max_delay)
+
+            def connect_async(self, host, port, keepalive):
+                self.connect_args = (host, port, keepalive)
+                if self.mode == "connect_error":
+                    return runtime_module.mqtt_client.MQTT_ERR_CONN_REFUSED
+                return None
+
+            def loop_start(self):
+                self.loop_started = True
+                return runtime_module.mqtt_client.MQTT_ERR_SUCCESS
+
+            def disconnect(self):
+                self.disconnect_thread = threading.current_thread()
+
+            def loop_stop(self):
+                self.loop_stop_thread = threading.current_thread()
+
+        class ConfigEntries:
+            async def async_forward_entry_setups(self, entry, platforms):
+                return None
+
+            async def async_unload_platforms(self, entry, platforms):
+                return True
+
+        async def async_add_executor_job(target, *args):
+            return target(*args)
+
+        def make_runtime(hass, entry):
+            runtime = LoRaWANRuntime(hass, entry)
+            runtime.uplink_scheduler.async_load = AsyncMock()
+            runtime.async_load_cache = AsyncMock()
+            runtime.async_save_cache = AsyncMock()
+            runtimes.append(runtime)
+            return runtime
+
+        def new_entry(entry_id):
+            entry = MockConfigEntry(
+                domain=DOMAIN,
+                entry_id=entry_id,
+                data={"host": "broker", "port": 1883, "ssl": True},
+            )
+            entry.async_on_unload = lambda callback: None
+            entry.add_update_listener = lambda callback: lambda: None
+            return entry
+
+        hass = SimpleNamespace(
+            loop=loop,
+            data={},
+            is_running=True,
+            config=SimpleNamespace(config_dir="/tmp/lorawan-ha-activation"),
+            config_entries=ConfigEntries(),
+            async_add_executor_job=async_add_executor_job,
+            async_create_task=asyncio.create_task,
+        )
+        no_op = patch.multiple(
+            integration,
+            LoRaWANRuntime=make_runtime,
+            _sync_entry_title=lambda hass, entry: None,
+            _remove_obsolete_remaining_entities=lambda hass, entry: None,
+            _remove_stale_downlink_entities=lambda hass, entry, runtime: None,
+            _remove_stale_climate_entities=lambda hass, entry: None,
+            _remove_stale_cover_entities=lambda hass, entry: None,
+            _remove_stale_composed_entities=lambda *args: None,
+            _detach_legacy_shared_devices=lambda hass, entry: None,
+        )
+        try:
+            with (
+                no_op,
+                patch.object(runtime_module.mqtt_client, "Client", Client),
+                patch.object(
+                    runtime_module,
+                    "async_track_time_interval",
+                    return_value=lambda: None,
+                ),
+            ):
+                entry = new_entry("activation-success")
+                self.assertTrue(await integration.async_setup_entry(hass, entry))
+                self.assertTrue(hass.data[DOMAIN][entry.entry_id] is runtimes[0])
+                self.assertIsNotNone(clients[0].tls_thread)
+                self.assertIsNotNone(clients[0].loop_started)
+
+                self.assertTrue(await integration.async_unload_entry(hass, entry))
+                self.assertIsNotNone(clients[0].disconnect_thread)
+                self.assertIsNotNone(clients[0].loop_stop_thread)
+                self.assertNotIn(entry.entry_id, hass.data[DOMAIN])
+
+                self.assertTrue(await integration.async_setup_entry(hass, entry))
+                self.assertEqual(len(runtimes), 2)
+                self.assertTrue(await integration.async_unload_entry(hass, entry))
+
+                for mode, expected in (
+                    ("tls_error", ConfigEntryError),
+                    ("connect_error", ConfigEntryNotReady),
+                ):
+                    with self.subTest(mode=mode):
+                        Client.mode = mode
+                        failed_entry = new_entry(f"activation-{mode}")
+                        with self.assertRaises(expected):
+                            await integration.async_setup_entry(hass, failed_entry)
+                        self.assertNotIn(
+                            failed_entry.entry_id,
+                            hass.data[DOMAIN],
+                        )
+        finally:
+            Client.mode = "ok"
+
     async def test_multiple_config_entries_get_independent_runtimes(self):
         import custom_components.lorawan as integration
         from custom_components.lorawan import DOMAIN

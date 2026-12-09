@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.61 - 2026-12-09
+
+- Der vollständige Config-Entry-Aktivierungspfad einschließlich früher
+  Setup-Fehler, Runtime-Start, MQTT-Verbindung und Plattform-Unload wird mit
+  vollständigem Traceback protokolliert und kontrolliert bereinigt.
+- `runtime.async_start()` und `runtime.async_stop()` lassen unerwartete
+  Fehler nicht mehr unprotokolliert durch; Setup-/Unload-Fehler werden sauber
+  als Config-Entry-Fehler an Home Assistant zurückgegeben.
+- Regressionstest für den echten Runtime-Aktivierungspfad mit TLS-Fehler,
+  MQTT-Connect-Fehler, Unload und erneutem Setup ergänzt.
+
 ## 0.1.60 - 2026-12-09
 
 - Setup-Fehler der separaten `lorawan`-Integration werden als retrybare MQTT-

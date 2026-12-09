@@ -194,6 +194,20 @@ class LoRaWANRuntime:
         )
 
     async def async_start(self) -> None:
+        """Start the runtime and log every setup exception with its traceback."""
+        try:
+            await self._async_start()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            self.last_error = str(err)
+            _LOGGER.exception(
+                "LoRaWAN runtime setup failed for config entry %s",
+                self.entry.entry_id,
+            )
+            raise
+
+    async def _async_start(self) -> None:
         """Connect to the configured MQTT broker and subscribe to uplinks."""
         if self._started and not self._stopped:
             return
