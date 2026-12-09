@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import colorsys
+import logging
 import uuid
 from copy import deepcopy
 
 import voluptuous as vol
-from paho.mqtt import client as mqtt_client
-
 from homeassistant import config_entries
 from homeassistant.const import (
     CONF_HOST,
@@ -19,25 +18,28 @@ from homeassistant.const import (
     CONF_USERNAME,
 )
 from homeassistant.helpers.selector import ColorRGBSelector
+from paho.mqtt import client as mqtt_client
 
 from .const import (
-    CONF_CREATE_RAW_SENSORS,
     CONF_CONNECTION_COLOR,
+    CONF_CREATE_RAW_SENSORS,
     CONF_CREATE_REMAINING_SENSORS,
     CONF_DEVICE_CREATE_RAW_SENSORS,
     CONF_DEVICE_CREATE_REMAINING_SENSORS,
     CONF_DEVICE_OFFLINE_AFTER_HOURS,
     CONF_DOWNLINK_PROFILES,
     CONF_KNOWN_DEFAULT_PROFILE_TYPES,
-    CONF_RESTORE_DEFAULT_PROFILES_ON_START,
     CONF_OFFLINE_AFTER_HOURS,
+    CONF_RESTORE_DEFAULT_PROFILES_ON_START,
     CONF_SSL,
-    DEFAULT_MQTT_PORT,
     DEFAULT_CONNECTION_COLOR,
+    DEFAULT_MQTT_PORT,
     DEFAULT_NAME,
     DEFAULT_OFFLINE_AFTER_HOURS,
     DOMAIN,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class LoRaWANConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -271,19 +273,31 @@ async def _async_test_mqtt_connection(config: dict) -> bool:
 
     client.on_connect = on_connect
     username = config.get(CONF_USERNAME, "")
-    if username:
-        client.username_pw_set(username, config.get(CONF_PASSWORD) or None)
-    if config.get(CONF_SSL, False):
-        client.tls_set()
-
     try:
+        if username:
+            client.username_pw_set(username, config.get(CONF_PASSWORD) or None)
+        if config.get(CONF_SSL, False):
+            # Loading the system CA store can block.  Config flows execute on
+            # Home Assistant's loop, so keep paho TLS setup in a worker thread.
+            await asyncio.to_thread(client.tls_set)
+        client.connect_timeout = 10
         client.connect_async(config[CONF_HOST], config[CONF_PORT], keepalive=15)
         client.loop_start()
         return await asyncio.wait_for(connected, timeout=10)
-    except (OSError, ValueError, asyncio.TimeoutError):
+    except (OSError, ValueError, TimeoutError):
         return False
     finally:
+        try:
+            await asyncio.to_thread(_stop_mqtt_client, client)
+        except Exception as err:  # noqa: BLE001 - connection test cleanup is best effort
+            _LOGGER.debug("MQTT config-flow client cleanup failed: %s", err)
+
+
+def _stop_mqtt_client(client: mqtt_client.Client) -> None:
+    """Stop a config-flow test client without blocking Home Assistant."""
+    try:
         client.disconnect()
+    finally:
         client.loop_stop()
 
 

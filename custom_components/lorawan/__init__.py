@@ -8,12 +8,16 @@ from copy import deepcopy
 from pathlib import Path
 
 import voluptuous as vol
-
-from homeassistant.components import frontend
+from homeassistant.components import frontend, websocket_api
 from homeassistant.components.http import StaticPathConfig
-from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_HOST, CONF_NAME, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
+from homeassistant.const import (
+    CONF_HOST,
+    CONF_NAME,
+    CONF_PASSWORD,
+    CONF_PORT,
+    CONF_USERNAME,
+)
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -21,27 +25,27 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
-    CONF_DEVICE_OFFLINE_AFTER_HOURS,
     CONF_CONNECTION_COLOR,
-    CONF_DOWNLINK_PROFILES,
-    CONF_KNOWN_DEFAULT_PROFILE_TYPES,
-    CONF_RESTORE_DEFAULT_PROFILES_ON_START,
-    CONF_DEVICE_CREATE_RAW_SENSORS,
-    CONF_DEVICE_CREATE_REMAINING_SENSORS,
-    CONF_DEVICE_TILE_VALUES,
-    CONF_DEVICE_CLIMATE_ENTITIES,
-    CONF_DEVICE_COVER_ENTITIES,
-    CONF_DEVICE_LIGHT_ENTITIES,
-    CONF_DEVICE_HUMIDIFIER_ENTITIES,
-    CONF_DEVICE_LOCK_ENTITIES,
-    CONF_DEVICE_LAWN_MOWER_ENTITIES,
-    CONF_DEVICE_VACUUM_ENTITIES,
     CONF_CREATE_RAW_SENSORS,
     CONF_CREATE_REMAINING_SENSORS,
+    CONF_DEVICE_CLIMATE_ENTITIES,
+    CONF_DEVICE_COVER_ENTITIES,
+    CONF_DEVICE_CREATE_RAW_SENSORS,
+    CONF_DEVICE_CREATE_REMAINING_SENSORS,
+    CONF_DEVICE_HUMIDIFIER_ENTITIES,
+    CONF_DEVICE_LAWN_MOWER_ENTITIES,
+    CONF_DEVICE_LIGHT_ENTITIES,
+    CONF_DEVICE_LOCK_ENTITIES,
+    CONF_DEVICE_OFFLINE_AFTER_HOURS,
+    CONF_DEVICE_TILE_VALUES,
+    CONF_DEVICE_VACUUM_ENTITIES,
+    CONF_DOWNLINK_PROFILES,
+    CONF_KNOWN_DEFAULT_PROFILE_TYPES,
     CONF_OFFLINE_AFTER_HOURS,
+    CONF_RESTORE_DEFAULT_PROFILES_ON_START,
     CONF_SSL,
-    DEFAULT_MQTT_PORT,
     DEFAULT_CONNECTION_COLOR,
+    DEFAULT_MQTT_PORT,
     DEFAULT_OFFLINE_AFTER_HOURS,
     DEFAULT_TOPIC_FILTERS,
     DOMAIN,
@@ -49,8 +53,13 @@ from .const import (
     SIGNAL_DEVICE_ADDED,
     device_identifier,
 )
+from .downlinks import (
+    BUILTIN_PROFILES,
+    merged_profiles,
+    parameter_payload,
+    profile_for_device,
+)
 from .runtime import LoRaWANRuntime
-from .downlinks import BUILTIN_PROFILES, merged_profiles, parameter_payload, profile_for_device
 
 PANEL_STATIC_URL = "/lorawan_static"
 SERVICE_CONFIGURE_MQTT = "configure_mqtt"
@@ -465,8 +474,8 @@ async def _websocket_devices(
     devices = []
     for entry in entries:
         runtime: LoRaWANRuntime | None = runtimes.get(entry.entry_id)
-        registry_devices = (
-            device_registry.devices.get_devices_for_config_entry_id(entry.entry_id)
+        registry_devices = dr.async_entries_for_config_entry(
+            device_registry, entry.entry_id
         )
         registry_by_eui, registry_identifiers = _registry_devices_by_eui(
             registry_devices, entry.entry_id
@@ -478,13 +487,12 @@ async def _websocket_devices(
             clean_dev_eui = _clean_dev_eui(dev_eui)
             registry_device = registry_by_eui.get(clean_dev_eui)
             if registry_device is None:
-                registry_device = device_registry.async_get_device(
-                    identifiers={
-                        (
-                            DOMAIN,
-                            device_identifier(entry.entry_id, runtime_device.dev_eui),
-                        )
-                    }
+                registry_device = device_registry.async_get_device_by_identifier(
+                    (
+                        DOMAIN,
+                        device_identifier(entry.entry_id, runtime_device.dev_eui),
+                    ),
+                    entry.entry_id,
                 )
             identifiers = (
                 _device_domain_identifiers(registry_device.identifiers, entry.entry_id)
@@ -505,7 +513,7 @@ async def _websocket_devices(
                     runtime_device,
                     clean_dev_eui,
                 )
-            except Exception:  # noqa: BLE001 - registry data must not hide runtime devices
+            except Exception:
                 _LOGGER.exception(
                     "Failed to enrich LoRaWAN device %s from the registries",
                     runtime_device.dev_eui,
@@ -545,7 +553,7 @@ async def _websocket_devices(
                     None,
                     _clean_dev_eui(dev_eui),
                 )
-            except Exception:  # noqa: BLE001 - ignore broken stale registry entries
+            except Exception:
                 _LOGGER.exception(
                     "Failed to add stale LoRaWAN registry device %s",
                     registry_device.id,
@@ -817,6 +825,15 @@ async def _websocket_subscribe_devices(
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up LoRaWAN from a config entry."""
+    runtimes = hass.data.setdefault(DOMAIN, {})
+    existing_runtime: LoRaWANRuntime | None = runtimes.get(entry.entry_id)
+    if existing_runtime is not None and not existing_runtime.stopped:
+        # HA normally unloads before setting up again.  Keeping this guard makes
+        # a repeated setup idempotent and avoids leaking a second MQTT client.
+        return True
+    if existing_runtime is not None:
+        await existing_runtime.async_stop()
+        runtimes.pop(entry.entry_id, None)
     if not hass.is_running:
         configured_profiles = list(entry.data.get(CONF_DOWNLINK_PROFILES) or [])
         current_default_types = [profile["deviceType"] for profile in BUILTIN_PROFILES]
@@ -852,32 +869,37 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _sync_entry_title(hass, entry)
     _remove_obsolete_remaining_entities(hass, entry)
     runtime = LoRaWANRuntime(hass, entry)
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = runtime
-
-    await runtime.uplink_scheduler.async_load()
-    await runtime.async_start()
-    _remove_stale_downlink_entities(hass, entry, runtime)
-    _remove_stale_climate_entities(hass, entry)
-    _remove_stale_cover_entities(hass, entry)
-    for domain, config_key in (
-        ("light", CONF_DEVICE_LIGHT_ENTITIES),
-        ("humidifier", CONF_DEVICE_HUMIDIFIER_ENTITIES),
-        ("lock", CONF_DEVICE_LOCK_ENTITIES),
-        ("lawn_mower", CONF_DEVICE_LAWN_MOWER_ENTITIES),
-        ("vacuum", CONF_DEVICE_VACUUM_ENTITIES),
-    ):
-        _remove_stale_composed_entities(hass, entry, domain, config_key)
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    _detach_legacy_shared_devices(hass, entry)
-    entry.async_on_unload(entry.add_update_listener(async_update_entry))
-    return True
+    runtimes[entry.entry_id] = runtime
+    try:
+        await runtime.uplink_scheduler.async_load()
+        await runtime.async_start()
+        _remove_stale_downlink_entities(hass, entry, runtime)
+        _remove_stale_climate_entities(hass, entry)
+        _remove_stale_cover_entities(hass, entry)
+        for domain, config_key in (
+            ("light", CONF_DEVICE_LIGHT_ENTITIES),
+            ("humidifier", CONF_DEVICE_HUMIDIFIER_ENTITIES),
+            ("lock", CONF_DEVICE_LOCK_ENTITIES),
+            ("lawn_mower", CONF_DEVICE_LAWN_MOWER_ENTITIES),
+            ("vacuum", CONF_DEVICE_VACUUM_ENTITIES),
+        ):
+            _remove_stale_composed_entities(hass, entry, domain, config_key)
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        _detach_legacy_shared_devices(hass, entry)
+        entry.async_on_unload(entry.add_update_listener(async_update_entry))
+        return True
+    except Exception:
+        await runtime.async_stop()
+        if runtimes.get(entry.entry_id) is runtime:
+            runtimes.pop(entry.entry_id, None)
+        raise
 
 
 def _detach_legacy_shared_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Detach this entry from devices created with the old DevEUI-only identifier."""
     device_registry = dr.async_get(hass)
     for registry_device in list(
-        device_registry.devices.get_devices_for_config_entry_id(entry.entry_id)
+        dr.async_entries_for_config_entry(device_registry, entry.entry_id)
     ):
         if any(
             domain == DOMAIN and "_" not in str(identifier)
@@ -1004,7 +1026,7 @@ def _sync_diagnostic_entity_status(hass: HomeAssistant, entry: ConfigEntry) -> N
         if not entity.unique_id.startswith(prefix):
             continue
         dev_eui, _, value_key = entity.unique_id[len(prefix) :].partition("_")
-        if value_key.startswith("raw_") or value_key.startswith("downlink_raw_"):
+        if value_key.startswith(("raw_", "downlink_raw_")):
             enabled = raw_overrides.get(
                 _clean_dev_eui(dev_eui), data.get(CONF_CREATE_RAW_SENSORS, True)
             )
@@ -1037,11 +1059,18 @@ def _remove_obsolete_remaining_entities(hass: HomeAssistant, entry: ConfigEntry)
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a LoRaWAN config entry."""
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    runtime: LoRaWANRuntime | None = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    runtimes = hass.data.get(DOMAIN, {})
+    runtime: LoRaWANRuntime | None = runtimes.get(entry.entry_id)
     if runtime is not None:
-        await runtime.async_stop()
-    return unload_ok
+        try:
+            await runtime.async_stop()
+        except Exception:
+            _LOGGER.exception("Failed to stop LoRaWAN runtime during unload")
+    try:
+        return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    finally:
+        if runtimes.get(entry.entry_id) is runtime:
+            runtimes.pop(entry.entry_id, None)
 
 
 def _clean_dev_eui(value: str) -> str:

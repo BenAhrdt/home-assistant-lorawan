@@ -2,7 +2,9 @@
 from datetime import UTC, datetime
 
 from homeassistant.core import callback
-from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
@@ -84,8 +86,9 @@ class UplinkScheduler:
                 device = self.runtime.devices.get(dev_eui)
                 if device is None:
                     return
-                registry_device = dr.async_get(self.hass).async_get_device(
-                    identifiers={(DOMAIN, device_identifier(self.runtime.entry.entry_id, dev_eui))}
+                registry_device = dr.async_get(self.hass).async_get_device_by_identifier(
+                    (DOMAIN, device_identifier(self.runtime.entry.entry_id, dev_eui)),
+                    self.runtime.entry.entry_id,
                 )
                 if registry_device is None:
                     return

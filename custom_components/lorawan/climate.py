@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
 import logging
+from typing import Any
 
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
@@ -45,7 +45,7 @@ class LoRaWANClimate(ClimateEntity):
     """A climate entity assembled from uplink and downlink entities."""
 
     _attr_has_entity_name = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(
         self, runtime: LoRaWANRuntime, dev_eui: str, definition: dict[str, Any]
@@ -74,12 +74,12 @@ class LoRaWANClimate(ClimateEntity):
         return self.runtime.is_device_online(self.dev_eui)
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return the assigned current-temperature uplink."""
         return self._numeric_state("current_temperature_entity_id")
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return confirmed or optimistic target temperature."""
         confirmed = self._numeric_state("target_temperature_state_entity_id")
         return confirmed if confirmed is not None else self._optimistic_target

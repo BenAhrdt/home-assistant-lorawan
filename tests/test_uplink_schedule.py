@@ -125,7 +125,9 @@ class BridgeTests(unittest.TestCase):
             result = types.ModuleType(name)
             result.__dict__.update(attrs)
             return result
-        device_registry = types.SimpleNamespace(async_get_device=lambda **kw: self.device)
+        device_registry = types.SimpleNamespace(
+            async_get_device_by_identifier=lambda *args: self.device
+        )
         area_registry = types.SimpleNamespace(async_get_area=lambda area_id: self.area)
         modules = {
             "homeassistant": module("homeassistant"),

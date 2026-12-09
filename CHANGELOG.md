@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.59 - 2026-12-09
+
+- TLS-Konfiguration und MQTT-Client-Abbau der separaten `lorawan`-Integration
+  laufen nicht mehr blockierend im Home-Assistant-Event-Loop.
+- Setup, Unload, MQTT-Reconnects, Hintergrund-Cachewrites, Timer und Callbacks
+  sind wiederholbar und werden beim Unload geordnet beendet.
+- Device-Registry- und Climate-Entity-Zugriffe auf die aktuellen Home-
+  Assistant-APIs aktualisiert; bestehende Geräte-IDs und MQTT-Themen bleiben
+  unverändert.
+- Regressionstests für Setup/Unload, TLS, Reconnect, Registry und Climate
+  ergänzt; CI prüft HA 2026.12.1 und den verfügbaren 2026.12-Beta-Build.
+
 ## 0.1.58 - 2026-11-26
 
 - Der Downlink-Feedback-Blueprint unterstützt beliebig viele wiederholbare

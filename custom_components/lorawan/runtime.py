@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 import base64
+import json
 import logging
 import re
 from collections import deque
@@ -14,8 +15,8 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from paho.mqtt import client as mqtt_client
@@ -37,16 +38,12 @@ from .const import (
     EVENT_ENTITIES_UPDATED,
     SIGNAL_ADD_BINARY_SENSOR,
     SIGNAL_ADD_DOWNLINK_CONTROL,
-    SIGNAL_REMOVE_DOWNLINK_CONTROL,
     SIGNAL_ADD_SENSOR,
     SIGNAL_DEVICE_ADDED,
+    SIGNAL_REMOVE_DOWNLINK_CONTROL,
     SIGNAL_UPDATE_DOWNLINK_CONTROLS,
     SIGNAL_UPDATE_ENTITY,
 )
-from .models import LoRaWANDevice, LoRaWANMessage, LoRaWANValue
-from .normalizer import normalize_message
-from .uplinks import UPLINK_HISTORY_LIMIT, remember_uplink
-from .uplink_scheduler import UplinkScheduler
 from .downlinks import (
     INTERNAL_BASE_PROFILE,
     custom_send_request,
@@ -56,12 +53,20 @@ from .downlinks import (
     profile_for_device,
     state_options,
 )
+from .models import LoRaWANDevice, LoRaWANMessage, LoRaWANValue
+from .normalizer import normalize_message
+from .uplink_scheduler import UplinkScheduler
+from .uplinks import UPLINK_HISTORY_LIMIT, remember_uplink
 
 _LOGGER = logging.getLogger(__name__)
 
 UnsubscribeCallback = Callable[[], None]
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = "lorawan_runtime"
+MQTT_RECONNECT_MIN_DELAY = 1
+MQTT_RECONNECT_MAX_DELAY = 60
+MQTT_CONNECT_TIMEOUT = 10
+MQTT_SHUTDOWN_TIMEOUT = 10
 
 
 class LoRaWANRuntime:
@@ -114,8 +119,14 @@ class LoRaWANRuntime:
         self.entity_platforms: dict[str, str] = {}
         self._pending_entity_updates: set[str] = set()
         self._entity_update_flush_scheduled = False
+        self._entity_update_handle: asyncio.Handle | None = None
         self._mqtt_client: mqtt_client.Client | None = None
         self._unsub_offline_timer: UnsubscribeCallback | None = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._stop_task: asyncio.Task[None] | None = None
+        self._started = False
+        self._stopping = False
+        self._stopped = False
         self.connected = False
         self.last_error: str | None = None
         self.last_connected_at: str | None = None
@@ -143,19 +154,32 @@ class LoRaWANRuntime:
             f"{STORAGE_KEY_PREFIX}_{entry.entry_id}",
         )
 
+    @property
+    def stopped(self) -> bool:
+        """Return whether this runtime has completed its shutdown."""
+        return self._stopped
+
     @callback
     def schedule_entity_update(self, entity_id: str) -> None:
         """Batch entity updates from one MQTT message into one HA event."""
+        if self._stopping or self._stopped:
+            return
         self._pending_entity_updates.add(entity_id)
         if self._entity_update_flush_scheduled:
             return
         self._entity_update_flush_scheduled = True
-        self.hass.loop.call_soon(self._flush_entity_updates)
+        self._entity_update_handle = self.hass.loop.call_soon(
+            self._flush_entity_updates
+        )
 
     @callback
     def _flush_entity_updates(self) -> None:
         """Publish the entity IDs updated during the current event-loop turn."""
+        self._entity_update_handle = None
         self._entity_update_flush_scheduled = False
+        if self._stopping or self._stopped:
+            self._pending_entity_updates.clear()
+            return
         entity_ids = sorted(self._pending_entity_updates)
         self._pending_entity_updates.clear()
         if not entity_ids:
@@ -171,6 +195,11 @@ class LoRaWANRuntime:
 
     async def async_start(self) -> None:
         """Connect to the configured MQTT broker and subscribe to uplinks."""
+        if self._started and not self._stopped:
+            return
+        if self._stopping or self._stopped:
+            raise RuntimeError("LoRaWAN runtime cannot be started after stopping")
+        self._started = True
         await self.async_load_cache()
         self._refresh_device_online_states()
         self._unsub_offline_timer = async_track_time_interval(
@@ -198,25 +227,104 @@ class LoRaWANRuntime:
         if self.username:
             client.username_pw_set(self.username, self.password or None)
         if self.use_ssl:
-            client.tls_set()
+            # paho's tls_set() loads the system CA store synchronously.  Some
+            # systems make that call noticeably slow, so keep it off HA's loop.
+            await self.hass.async_add_executor_job(client.tls_set)
+
+        # paho's threaded loop handles reconnects.  Bound its exponential
+        # backoff so broker outages cannot result in a hot reconnect loop.
+        client.reconnect_delay_set(
+            min_delay=MQTT_RECONNECT_MIN_DELAY,
+            max_delay=MQTT_RECONNECT_MAX_DELAY,
+        )
+        client.connect_timeout = MQTT_CONNECT_TIMEOUT
 
         self._mqtt_client = client
-        client.connect_async(self.host, self.port, keepalive=60)
-        client.loop_start()
+        try:
+            client.connect_async(self.host, self.port, keepalive=60)
+            client.loop_start()
+        except Exception:
+            self._mqtt_client = None
+            raise
         _LOGGER.debug("Started LoRaWAN MQTT client for %s:%s", self.host, self.port)
 
     async def async_stop(self) -> None:
         """Stop the MQTT client."""
-        self.uplink_scheduler.stop()
-        if self._unsub_offline_timer is not None:
-            self._unsub_offline_timer()
-            self._unsub_offline_timer = None
-        await self.async_save_cache()
-        if self._mqtt_client is None:
+        if self._stopped:
             return
-        self._mqtt_client.disconnect()
-        self._mqtt_client.loop_stop()
-        self._mqtt_client = None
+        if self._stop_task is not None:
+            await asyncio.shield(self._stop_task)
+            return
+
+        self._stop_task = asyncio.current_task()
+        try:
+            self._stopping = True
+            self.connected = False
+            self.uplink_scheduler.stop()
+            if self._unsub_offline_timer is not None:
+                self._unsub_offline_timer()
+                self._unsub_offline_timer = None
+            if self._entity_update_handle is not None:
+                self._entity_update_handle.cancel()
+                self._entity_update_handle = None
+            self._entity_update_flush_scheduled = False
+            self._pending_entity_updates.clear()
+
+            client = self._mqtt_client
+            self._mqtt_client = None
+            if client is not None:
+                # Prevent callbacks racing with unload from scheduling new work.
+                client.on_connect = None
+                client.on_disconnect = None
+                client.on_message = None
+                try:
+                    await asyncio.wait_for(
+                        self.hass.async_add_executor_job(_stop_mqtt_client, client),
+                        timeout=MQTT_SHUTDOWN_TIMEOUT,
+                    )
+                except TimeoutError:
+                    _LOGGER.error(
+                        "Timed out while stopping LoRaWAN MQTT client for %s",
+                        self.entry.entry_id,
+                    )
+                except Exception:
+                    _LOGGER.exception("Failed to stop LoRaWAN MQTT client")
+
+            await self._async_wait_for_background_tasks()
+            try:
+                await asyncio.wait_for(
+                    self.async_save_cache(), timeout=MQTT_SHUTDOWN_TIMEOUT
+                )
+            except TimeoutError:
+                _LOGGER.error("Timed out while saving LoRaWAN runtime cache")
+            except Exception:
+                _LOGGER.exception("Failed to save LoRaWAN runtime cache during unload")
+            self._stopped = True
+        finally:
+            self._stop_task = None
+
+    async def _async_wait_for_background_tasks(self) -> None:
+        """Wait for cache writes already queued before unload."""
+        if not self._background_tasks:
+            return
+        tasks = tuple(self._background_tasks)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True),
+                timeout=MQTT_SHUTDOWN_TIMEOUT,
+            )
+        except TimeoutError:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _schedule_cache_save(self) -> None:
+        """Queue a cache write and retain it until it has completed."""
+        if self._stopping or self._stopped:
+            return
+        task = self.hass.async_create_task(self.async_save_cache())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     def send_downlink(self, network: str, device: LoRaWANDevice, profile: dict[str, Any], payload_hex: str) -> None:
         """Publish one encoded downlink through the active MQTT connection."""
@@ -258,11 +366,13 @@ class LoRaWANRuntime:
         result_code: int,
     ) -> None:
         """Subscribe after MQTT has connected."""
+        if self._stopping or self._stopped or client is not self._mqtt_client:
+            return
         if result_code != 0:
             self.connected = False
             self.last_error = f"MQTT connection failed with code {result_code}"
             _LOGGER.warning("LoRaWAN MQTT connection failed with code %s", result_code)
-            self.hass.loop.call_soon_threadsafe(
+            self._call_soon_threadsafe(
                 self._record_protocol_event,
                 "error",
                 "connection",
@@ -279,7 +389,7 @@ class LoRaWANRuntime:
             _format_duration((datetime.now(UTC) - disconnected_at).total_seconds())
             if disconnected_at else None
         )
-        self.hass.loop.call_soon_threadsafe(
+        self._call_soon_threadsafe(
             self._record_protocol_event,
             "info",
             "connection",
@@ -298,12 +408,14 @@ class LoRaWANRuntime:
         result_code: int,
     ) -> None:
         """Log MQTT disconnects."""
+        if self._stopping or self._stopped or client is not self._mqtt_client:
+            return
         self.connected = False
         self.last_disconnected_at = _utc_now()
         if result_code:
             self.last_error = f"MQTT disconnected with code {result_code}"
             _LOGGER.warning("LoRaWAN MQTT disconnected with code %s", result_code)
-        self.hass.loop.call_soon_threadsafe(
+        self._call_soon_threadsafe(
             self._record_protocol_event,
             "warning" if result_code else "info",
             "connection",
@@ -319,6 +431,8 @@ class LoRaWANRuntime:
         msg: mqtt_client.MQTTMessage,
     ) -> None:
         """Forward one MQTT message from the Paho thread to Home Assistant."""
+        if self._stopping or self._stopped or client is not self._mqtt_client:
+            return
         try:
             payload = msg.payload.decode("utf-8")
         except UnicodeDecodeError as err:
@@ -326,7 +440,7 @@ class LoRaWANRuntime:
             _LOGGER.warning("Ignoring non-UTF-8 LoRaWAN MQTT payload on %s: %s", msg.topic, err)
             return
 
-        self.hass.loop.call_soon_threadsafe(
+        self._call_soon_threadsafe(
             self._async_message_received,
             msg.topic,
             payload,
@@ -335,6 +449,8 @@ class LoRaWANRuntime:
     @callback
     def _async_message_received(self, topic: str, raw_payload: str) -> None:
         """Handle one MQTT message."""
+        if self._stopping or self._stopped:
+            return
         try:
             payload = json.loads(raw_payload)
         except (TypeError, json.JSONDecodeError) as err:
@@ -378,6 +494,8 @@ class LoRaWANRuntime:
         event: str,
     ) -> None:
         """Store a downlink event without treating it as an uplink."""
+        if self._stopping or self._stopped:
+            return
         received_at = _utc_now()
         self.downlink_event_count += 1
         self.downlink_event_counts[event] = self.downlink_event_counts.get(event, 0) + 1
@@ -393,10 +511,12 @@ class LoRaWANRuntime:
                 "event": event,
             }
         )
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     @callback
     def _store_message(self, message: LoRaWANMessage) -> None:
+        if self._stopping or self._stopped:
+            return
         device = message.device
         remember_uplink(self.uplinks_by_device, message, self.last_message_at or _utc_now())
         is_new_device = device.dev_eui not in self.devices
@@ -469,7 +589,7 @@ class LoRaWANRuntime:
         if message.message_type.casefold() in {"up", "uplink"}:
             self.uplink_scheduler.observe(device.dev_eui)
         self._send_queued_downlink(device)
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     @callback
     def _store_value(self, device: LoRaWANDevice, value: LoRaWANValue) -> None:
@@ -491,8 +611,10 @@ class LoRaWANRuntime:
     @callback
     def _async_check_device_online_states(self, now: datetime) -> None:
         """Refresh device online sensors periodically."""
+        if self._stopping or self._stopped:
+            return
         self._refresh_device_online_states()
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     @callback
     def _refresh_device_online_states(self) -> None:
@@ -556,6 +678,8 @@ class LoRaWANRuntime:
         device: LoRaWANDevice | None = None,
     ) -> None:
         """Append one persistent human-readable protocol event."""
+        if self._stopping or self._stopped:
+            return
         event: dict[str, Any] = {
             "timestamp": _utc_now(),
             "level": level,
@@ -573,7 +697,7 @@ class LoRaWANRuntime:
                 }
             )
         self.protocol_events.appendleft(event)
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     def is_device_online(self, dev_eui: str) -> bool:
         """Return the current online state for a device."""
@@ -679,7 +803,7 @@ class LoRaWANRuntime:
         }
         for value in self._downlink_diagnostic_values(device):
             self._store_value(device, value)
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     def _queue_downlink(
         self,
@@ -706,7 +830,7 @@ class LoRaWANRuntime:
         )
         for value in self._downlink_diagnostic_values(device):
             self._store_value(device, value)
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     def _send_queued_downlink(self, device: LoRaWANDevice) -> None:
         """Send a device's queued payload after receiving an uplink."""
@@ -718,7 +842,7 @@ class LoRaWANRuntime:
         )
         try:
             self.send_downlink(network, device, queued["profile"], queued["hex"])
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - preserve queued payload on any publish failure
             self.next_downlink_by_device[device.dev_eui] = queued
             _LOGGER.warning("Queued downlink for %s could not be sent: %s", device.dev_eui, err)
         for value in self._downlink_diagnostic_values(device):
@@ -861,7 +985,7 @@ class LoRaWANRuntime:
             raise ValueError("Unbekanntes LoRaWAN-Gerät")
         device.device_type = device_type.strip() or None
         self._refresh_downlink_controls()
-        self.hass.async_create_task(self.async_save_cache())
+        self._schedule_cache_save()
 
     def send_downlink_control(self, entity_key: str, value: Any) -> None:
         """Encode and publish a Home Assistant control value as a downlink."""
@@ -903,7 +1027,7 @@ class LoRaWANRuntime:
             if isinstance(encoded, str):
                 try:
                     payload_hex = base64.b64decode(encoded).hex().upper()
-                except Exception:
+                except Exception:  # noqa: BLE001 - malformed broker payload is non-fatal
                     payload_hex = ""
             self._store_downlink_diagnostics(device, payload_hex, payload)
             return
@@ -1024,6 +1148,16 @@ class LoRaWANRuntime:
             "protocol_events": list(self.protocol_events),
         }
 
+    def _call_soon_threadsafe(self, callback: Callable[..., Any], *args: Any) -> None:
+        """Schedule a paho callback without failing during HA shutdown."""
+        if self._stopping or self._stopped:
+            return
+        try:
+            self.hass.loop.call_soon_threadsafe(callback, *args)
+        except RuntimeError:
+            # The HA loop may already be closing while paho leaves its thread.
+            return
+
 
 def add_runtime_listener(
     hass: HomeAssistant,
@@ -1040,6 +1174,14 @@ def add_runtime_listener(
             add_entity(entity_key)
 
     return async_dispatcher_connect(hass, signal, _handle_add)
+
+
+def _stop_mqtt_client(client: mqtt_client.Client) -> None:
+    """Stop a paho client; called in HA's executor because loop_stop can wait."""
+    try:
+        client.disconnect()
+    finally:
+        client.loop_stop()
 
 
 def _utc_now() -> str:

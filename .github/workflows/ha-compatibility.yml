@@ -1,0 +1,42 @@
+name: Home Assistant compatibility
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    name: HA ${{ matrix.channel }} (${{ matrix.version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: stable
+            version: 2026.12.1
+            package: homeassistant==2026.12.1
+          - channel: beta
+            version: 2026.12.0b7
+            package: homeassistant==2026.12.0b7
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install Home Assistant and test support
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "${{ matrix.package }}" pytest-homeassistant-custom-component
+
+      - name: Run integration compatibility tests
+        run: python -m unittest tests.test_ha_compatibility -v

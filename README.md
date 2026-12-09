@@ -166,6 +166,18 @@ Multiple TTN and ChirpStack entries can be configured at the same time. Each
 entry must have a unique display name. A DevEUI occurring in more than one
 entry is represented by a separate Home Assistant device for each entry.
 
+## Development tests
+
+The focused compatibility tests can be run with a Home Assistant test
+environment installed:
+
+```text
+python -m unittest tests.test_ha_compatibility -v
+```
+
+The CI workflow runs these tests against Home Assistant 2026.12.1 and the
+available 2026.12 beta build.
+
 ## MQTT Topic Defaults
 
 TTN:
