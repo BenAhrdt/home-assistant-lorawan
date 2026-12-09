@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.60 - 2026-12-09
+
+- Setup-Fehler der separaten `lorawan`-Integration werden als retrybare MQTT-
+  oder kontrollierte Config-Entry-Fehler behandelt, ohne Runtime-Reste zu
+  hinterlassen.
+- Wiederholtes globales Setup, Setup/Unload einzelner Einträge und mehrere
+  LoRaWAN-Konfigurationseinträge erzeugen keine doppelten MQTT-Clients,
+  Services oder WebSocket-Registrierungen.
+- Paho-MQTT-Callbacks der aktuellen API, unmittelbare Verbindungsfehler,
+  Reconnect-Backoff und Subscribe-Fehler werden sicher behandelt.
+- TLS, Client-Abbau und Cache-Tasks bleiben außerhalb des Home-Assistant-
+  Event-Loops; Climate- und Device-Registry-Regressionstests wurden erweitert.
+
 ## 0.1.59 - 2026-12-09
 
 - TLS-Konfiguration und MQTT-Client-Abbau der separaten `lorawan`-Integration

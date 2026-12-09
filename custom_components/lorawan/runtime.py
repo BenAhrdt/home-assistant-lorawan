@@ -219,7 +219,9 @@ class LoRaWANRuntime:
             )
             return
 
-        client = mqtt_client.Client(client_id=f"home-assistant-lorawan-{self.entry.entry_id}")
+        client = _new_mqtt_client(
+            f"home-assistant-lorawan-{self.entry.entry_id}"
+        )
         client.on_connect = self._on_mqtt_connect
         client.on_disconnect = self._on_mqtt_disconnect
         client.on_message = self._on_mqtt_message
@@ -241,8 +243,12 @@ class LoRaWANRuntime:
 
         self._mqtt_client = client
         try:
-            client.connect_async(self.host, self.port, keepalive=60)
-            client.loop_start()
+            connect_result = client.connect_async(
+                self.host, self.port, keepalive=60
+            )
+            _raise_on_mqtt_error("connect_async", connect_result)
+            loop_result = client.loop_start()
+            _raise_on_mqtt_error("loop_start", loop_result)
         except Exception:
             self._mqtt_client = None
             raise
@@ -322,9 +328,25 @@ class LoRaWANRuntime:
         """Queue a cache write and retain it until it has completed."""
         if self._stopping or self._stopped:
             return
-        task = self.hass.async_create_task(self.async_save_cache())
+        save_cache = self.async_save_cache()
+        try:
+            task = self.hass.async_create_task(save_cache)
+        except Exception:
+            save_cache.close()
+            _LOGGER.debug("Could not schedule LoRaWAN cache save", exc_info=True)
+            return
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        task.add_done_callback(self._background_task_done)
+
+    def _background_task_done(self, task: asyncio.Task[Any]) -> None:
+        """Consume cache-task exceptions so they cannot become unhandled tasks."""
+        self._background_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            task.result()
+        except Exception:
+            _LOGGER.exception("LoRaWAN background cache task failed")
 
     def send_downlink(self, network: str, device: LoRaWANDevice, profile: dict[str, Any], payload_hex: str) -> None:
         """Publish one encoded downlink through the active MQTT connection."""
@@ -364,6 +386,7 @@ class LoRaWANRuntime:
         userdata: Any,
         flags: dict[str, Any],
         result_code: int,
+        *args: Any,
     ) -> None:
         """Subscribe after MQTT has connected."""
         if self._stopping or self._stopped or client is not self._mqtt_client:
@@ -398,18 +421,40 @@ class LoRaWANRuntime:
             + (f", Unterbrechung {duration}" if duration else ""),
         )
         for topic_filter in self.topic_filters:
-            client.subscribe(topic_filter)
+            if self._stopping or self._stopped:
+                return
+            try:
+                subscribe_result = client.subscribe(topic_filter)
+                _raise_on_mqtt_error("subscribe", subscribe_result)
+            except Exception as err:  # noqa: BLE001 - Paho callback must not escape
+                self.last_error = f"MQTT subscribe failed: {err}"
+                _LOGGER.warning(
+                    "Could not subscribe to LoRaWAN MQTT topic filter %s: %s",
+                    topic_filter,
+                    err,
+                )
+                self._call_soon_threadsafe(
+                    self._record_protocol_event,
+                    "error",
+                    "connection",
+                    "MQTT-Abonnement fehlgeschlagen",
+                    f"Topic {topic_filter}: {err}",
+                )
+                continue
             _LOGGER.debug("Subscribed to LoRaWAN MQTT topic filter %s", topic_filter)
 
     def _on_mqtt_disconnect(
         self,
         client: mqtt_client.Client,
         userdata: Any,
-        result_code: int,
+        *args: Any,
     ) -> None:
         """Log MQTT disconnects."""
         if self._stopping or self._stopped or client is not self._mqtt_client:
             return
+        # Paho callback API v1 passes only rc; v2 passes disconnect flags,
+        # reason code, and properties.
+        result_code = args[0] if len(args) == 1 else args[1] if len(args) >= 2 else 0
         self.connected = False
         self.last_disconnected_at = _utc_now()
         if result_code:
@@ -1182,6 +1227,26 @@ def _stop_mqtt_client(client: mqtt_client.Client) -> None:
         client.disconnect()
     finally:
         client.loop_stop()
+
+
+def _new_mqtt_client(client_id: str) -> mqtt_client.Client:
+    """Create a Paho client with the current callback API when available."""
+    kwargs: dict[str, Any] = {"client_id": client_id}
+    callback_api_version = getattr(mqtt_client, "CallbackAPIVersion", None)
+    if callback_api_version is not None:
+        kwargs["callback_api_version"] = callback_api_version.VERSION2
+    try:
+        return mqtt_client.Client(**kwargs)
+    except TypeError as err:
+        if "callback_api_version" not in str(err):
+            raise
+        return mqtt_client.Client(client_id=client_id)
+
+
+def _raise_on_mqtt_error(operation: str, result: Any) -> None:
+    """Turn an immediate Paho error code into a setup/reconnect exception."""
+    if result is not None and result != mqtt_client.MQTT_ERR_SUCCESS:
+        raise ConnectionError(f"MQTT {operation} failed with code {result}")
 
 
 def _utc_now() -> str:

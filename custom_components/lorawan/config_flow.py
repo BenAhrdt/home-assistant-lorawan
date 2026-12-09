@@ -259,21 +259,20 @@ async def _async_test_mqtt_connection(config: dict) -> bool:
     """Test MQTT authentication without subscribing or changing runtime state."""
     loop = asyncio.get_running_loop()
     connected = loop.create_future()
-    client = mqtt_client.Client(
-        client_id=f"home-assistant-lorawan-test-{uuid.uuid4().hex}"
-    )
+    client: mqtt_client.Client | None = None
 
     def on_connect(client, userdata, flags, result_code, *args):
         del client, userdata, flags, args
         def resolve() -> None:
             if not connected.done():
-                connected.set_result(int(result_code) == 0)
+                connected.set_result(result_code == 0)
 
         loop.call_soon_threadsafe(resolve)
 
-    client.on_connect = on_connect
     username = config.get(CONF_USERNAME, "")
     try:
+        client = _new_mqtt_client(f"home-assistant-lorawan-test-{uuid.uuid4().hex}")
+        client.on_connect = on_connect
         if username:
             client.username_pw_set(username, config.get(CONF_PASSWORD) or None)
         if config.get(CONF_SSL, False):
@@ -281,16 +280,26 @@ async def _async_test_mqtt_connection(config: dict) -> bool:
             # Home Assistant's loop, so keep paho TLS setup in a worker thread.
             await asyncio.to_thread(client.tls_set)
         client.connect_timeout = 10
-        client.connect_async(config[CONF_HOST], config[CONF_PORT], keepalive=15)
-        client.loop_start()
+        connect_result = client.connect_async(
+            config[CONF_HOST], config[CONF_PORT], keepalive=15
+        )
+        if (
+            connect_result is not None
+            and connect_result != mqtt_client.MQTT_ERR_SUCCESS
+        ):
+            return False
+        loop_result = client.loop_start()
+        if loop_result is not None and loop_result != mqtt_client.MQTT_ERR_SUCCESS:
+            return False
         return await asyncio.wait_for(connected, timeout=10)
-    except (OSError, ValueError, TimeoutError):
+    except (OSError, ValueError, TimeoutError, RuntimeError):
         return False
     finally:
-        try:
-            await asyncio.to_thread(_stop_mqtt_client, client)
-        except Exception as err:  # noqa: BLE001 - connection test cleanup is best effort
-            _LOGGER.debug("MQTT config-flow client cleanup failed: %s", err)
+        if client is not None:
+            try:
+                await asyncio.to_thread(_stop_mqtt_client, client)
+            except Exception as err:  # noqa: BLE001 - connection test cleanup is best effort
+                _LOGGER.debug("MQTT config-flow client cleanup failed: %s", err)
 
 
 def _stop_mqtt_client(client: mqtt_client.Client) -> None:
@@ -299,6 +308,20 @@ def _stop_mqtt_client(client: mqtt_client.Client) -> None:
         client.disconnect()
     finally:
         client.loop_stop()
+
+
+def _new_mqtt_client(client_id: str) -> mqtt_client.Client:
+    """Create a Paho client with the current callback API when available."""
+    kwargs = {"client_id": client_id}
+    callback_api_version = getattr(mqtt_client, "CallbackAPIVersion", None)
+    if callback_api_version is not None:
+        kwargs["callback_api_version"] = callback_api_version.VERSION2
+    try:
+        return mqtt_client.Client(**kwargs)
+    except TypeError as err:
+        if "callback_api_version" not in str(err):
+            raise
+        return mqtt_client.Client(client_id=client_id)
 
 
 def _normalized_name(name: str) -> str:

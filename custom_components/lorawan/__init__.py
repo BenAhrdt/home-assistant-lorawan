@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import colorsys
 import logging
+import ssl
 from copy import deepcopy
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from homeassistant.const import (
     CONF_USERNAME,
 )
 from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -66,12 +69,16 @@ SERVICE_CONFIGURE_MQTT = "configure_mqtt"
 SERVICE_CONFIGURE_DEVICE = "configure_device"
 SERVICE_CONFIGURE_DOWNLINK_PROFILES = "configure_downlink_profiles"
 _LOGGER = logging.getLogger(__name__)
+GLOBAL_SETUP_DONE = f"{DOMAIN}_global_setup_done"
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up the LoRaWAN sidebar panel."""
+    if hass.data.get(GLOBAL_SETUP_DONE):
+        return True
+
     async def async_configure_mqtt_service(call: ServiceCall) -> None:
         await _async_configure_mqtt(hass, call)
 
@@ -161,6 +168,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     websocket_api.async_register_command(hass, _websocket_subscribe_devices)
     websocket_api.async_register_command(hass, _websocket_downlinks)
     websocket_api.async_register_command(hass, _websocket_send_downlink)
+    hass.data[GLOBAL_SETUP_DONE] = True
     return True
 
 
@@ -888,11 +896,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _detach_legacy_shared_devices(hass, entry)
         entry.async_on_unload(entry.add_update_listener(async_update_entry))
         return True
-    except Exception:
-        await runtime.async_stop()
-        if runtimes.get(entry.entry_id) is runtime:
-            runtimes.pop(entry.entry_id, None)
+    except asyncio.CancelledError:
+        await _async_cleanup_runtime(runtimes, entry.entry_id, runtime)
         raise
+    except Exception as error:
+        await _async_cleanup_runtime(runtimes, entry.entry_id, runtime)
+        if isinstance(error, (ConfigEntryNotReady, ConfigEntryError)):
+            raise
+        if isinstance(error, ssl.SSLError):
+            raise ConfigEntryError(
+                f"LoRaWAN TLS setup failed: {error}"
+            ) from error
+        if isinstance(error, (ConnectionError, OSError, TimeoutError)):
+            not_ready = ConfigEntryNotReady(
+                f"LoRaWAN MQTT broker is not ready: {error}"
+            )
+            if hasattr(not_ready, "retry_after"):
+                not_ready.retry_after = 30
+            raise not_ready from error
+        _LOGGER.exception("Failed to set up LoRaWAN config entry")
+        raise ConfigEntryError(f"LoRaWAN setup failed: {error}") from error
 
 
 def _detach_legacy_shared_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -1071,6 +1094,21 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     finally:
         if runtimes.get(entry.entry_id) is runtime:
             runtimes.pop(entry.entry_id, None)
+
+
+async def _async_cleanup_runtime(
+    runtimes: dict[str, LoRaWANRuntime],
+    entry_id: str,
+    runtime: LoRaWANRuntime,
+) -> None:
+    """Stop and remove a partially initialized runtime without masking setup errors."""
+    try:
+        await runtime.async_stop()
+    except Exception:
+        _LOGGER.exception("Failed to clean up LoRaWAN runtime after setup failure")
+    finally:
+        if runtimes.get(entry_id) is runtime:
+            runtimes.pop(entry_id, None)
 
 
 def _clean_dev_eui(value: str) -> str:

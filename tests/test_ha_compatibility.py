@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import ssl
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -189,6 +190,188 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             # A second unload is a harmless no-op and does not recreate state.
             self.assertTrue(await integration.async_unload_entry(hass, entry))
 
+    async def test_global_setup_is_idempotent(self):
+        import custom_components.lorawan as integration
+
+        class HTTP:
+            def __init__(self):
+                self.calls = 0
+
+            async def async_register_static_paths(self, paths):
+                self.calls += 1
+
+        class Services:
+            def __init__(self):
+                self.calls = []
+
+            def async_register(self, domain, service, handler, schema=None):
+                self.calls.append((domain, service))
+
+        hass = SimpleNamespace(data={}, http=HTTP(), services=Services())
+        with (
+            patch.object(integration.frontend, "async_register_built_in_panel"),
+            patch.object(integration.websocket_api, "async_register_command") as ws,
+        ):
+            self.assertTrue(await integration.async_setup(hass, {}))
+            self.assertTrue(await integration.async_setup(hass, {}))
+
+        self.assertEqual(hass.http.calls, 1)
+        self.assertEqual(len(hass.services.calls), 3)
+        self.assertEqual(ws.call_count, 7)
+
+    async def test_setup_failures_are_converted_and_cleaned(self):
+        from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+
+        import custom_components.lorawan as integration
+        from custom_components.lorawan import DOMAIN
+
+        class Scheduler:
+            async def async_load(self):
+                return None
+
+        class Runtime:
+            failure: ClassVar[Exception] = OSError("broker unavailable")
+            instances: ClassVar[list] = []
+
+            def __init__(self, hass, entry):
+                self.stopped = False
+                self.uplink_scheduler = Scheduler()
+                self.stop_count = 0
+                Runtime.instances.append(self)
+
+            async def async_start(self):
+                raise self.failure
+
+            async def async_stop(self):
+                self.stop_count += 1
+                self.stopped = True
+
+        class ConfigEntries:
+            async def async_forward_entry_setups(self, entry, platforms):
+                raise AssertionError("platform forwarding must not run")
+
+        no_op = patch.multiple(
+            integration,
+            LoRaWANRuntime=Runtime,
+            _sync_entry_title=lambda hass, entry: None,
+            _remove_obsolete_remaining_entities=lambda hass, entry: None,
+            _remove_stale_downlink_entities=lambda hass, entry, runtime: None,
+            _remove_stale_climate_entities=lambda hass, entry: None,
+            _remove_stale_cover_entities=lambda hass, entry: None,
+            _remove_stale_composed_entities=lambda *args: None,
+            _detach_legacy_shared_devices=lambda hass, entry: None,
+        )
+
+        for failure, expected in (
+            (OSError("broker unavailable"), ConfigEntryNotReady),
+            (ssl.SSLError("invalid CA store"), ConfigEntryError),
+        ):
+            with self.subTest(failure=type(failure).__name__), no_op:
+                Runtime.failure = failure
+                entry = MockConfigEntry(
+                    domain=DOMAIN,
+                    entry_id=f"entry-{len(Runtime.instances)}",
+                    data={},
+                )
+                entry.async_on_unload = lambda callback: None
+                entry.add_update_listener = lambda callback: lambda: None
+                hass = SimpleNamespace(
+                    data={},
+                    is_running=True,
+                    config_entries=ConfigEntries(),
+                )
+                with self.assertRaises(expected):
+                    await integration.async_setup_entry(hass, entry)
+                runtime = Runtime.instances[-1]
+                self.assertEqual(runtime.stop_count, 1)
+                self.assertNotIn(entry.entry_id, hass.data[DOMAIN])
+
+    async def test_multiple_config_entries_get_independent_runtimes(self):
+        import custom_components.lorawan as integration
+        from custom_components.lorawan import DOMAIN
+
+        class Scheduler:
+            async def async_load(self):
+                return None
+
+        class Runtime:
+            instances: ClassVar[list] = []
+
+            def __init__(self, hass, entry):
+                self.stopped = False
+                self.uplink_scheduler = Scheduler()
+                self.entry_id = entry.entry_id
+                Runtime.instances.append(self)
+
+            async def async_start(self):
+                return None
+
+            async def async_stop(self):
+                self.stopped = True
+
+        class ConfigEntries:
+            async def async_forward_entry_setups(self, entry, platforms):
+                return None
+
+            async def async_unload_platforms(self, entry, platforms):
+                return True
+
+        entries = [
+            MockConfigEntry(domain=DOMAIN, entry_id="entry-a", data={}),
+            MockConfigEntry(domain=DOMAIN, entry_id="entry-b", data={}),
+        ]
+        for entry in entries:
+            entry.async_on_unload = lambda callback: None
+            entry.add_update_listener = lambda callback: lambda: None
+        hass = SimpleNamespace(
+            data={},
+            is_running=True,
+            config_entries=ConfigEntries(),
+        )
+        no_op = patch.multiple(
+            integration,
+            LoRaWANRuntime=Runtime,
+            _sync_entry_title=lambda hass, entry: None,
+            _remove_obsolete_remaining_entities=lambda hass, entry: None,
+            _remove_stale_downlink_entities=lambda hass, entry, runtime: None,
+            _remove_stale_climate_entities=lambda hass, entry: None,
+            _remove_stale_cover_entities=lambda hass, entry: None,
+            _remove_stale_composed_entities=lambda *args: None,
+            _detach_legacy_shared_devices=lambda hass, entry: None,
+        )
+        with no_op:
+            for entry in entries:
+                self.assertTrue(await integration.async_setup_entry(hass, entry))
+            self.assertEqual(
+                {runtime.entry_id for runtime in Runtime.instances},
+                {entry.entry_id for entry in entries},
+            )
+            for entry in entries:
+                self.assertTrue(await integration.async_unload_entry(hass, entry))
+        self.assertFalse(hass.data[DOMAIN])
+
+    async def test_unload_removes_runtime_when_stop_reports_an_error(self):
+        import custom_components.lorawan as integration
+        from custom_components.lorawan import DOMAIN
+
+        class Runtime:
+            stopped = False
+
+            async def async_stop(self):
+                raise RuntimeError("stop failed")
+
+        class ConfigEntries:
+            async def async_unload_platforms(self, entry, platforms):
+                return True
+
+        entry = MockConfigEntry(domain=DOMAIN, entry_id="entry", data={})
+        hass = SimpleNamespace(
+            data={DOMAIN: {entry.entry_id: Runtime()}},
+            config_entries=ConfigEntries(),
+        )
+        self.assertTrue(await integration.async_unload_entry(hass, entry))
+        self.assertNotIn(entry.entry_id, hass.data[DOMAIN])
+
     async def test_tls_reconnect_and_executor_shutdown(self):
         from custom_components.lorawan import runtime as runtime_module
         from custom_components.lorawan.runtime import LoRaWANRuntime
@@ -199,8 +382,9 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         class Client:
             instances: ClassVar[list] = []
 
-            def __init__(self, client_id):
+            def __init__(self, client_id, callback_api_version=None):
                 self.client_id = client_id
+                self.callback_api_version = callback_api_version
                 self.tls_thread = None
                 self.disconnect_thread = None
                 self.loop_stop_thread = None
@@ -275,13 +459,21 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             await runtime.async_start()
             client = Client.instances[0]
             self.assertIsNot(client.tls_thread, main_thread)
+            callback_api_version = getattr(
+                runtime_module.mqtt_client, "CallbackAPIVersion", None
+            )
+            if callback_api_version is not None:
+                self.assertEqual(
+                    client.callback_api_version,
+                    callback_api_version.VERSION2,
+                )
             self.assertEqual(client.reconnect_delay, (1, 60))
             self.assertEqual(client.connect_timeout, 10)
 
             client.on_connect(client, None, {}, 0)
             await asyncio.sleep(0)
             self.assertTrue(runtime.connected)
-            client.on_disconnect(client, None, 1)
+            client.on_disconnect(client, None, {}, 1, None)
             await asyncio.sleep(0)
             self.assertFalse(runtime.connected)
             client.on_connect(client, None, {}, 0)
@@ -347,7 +539,10 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             )
 
         class Client:
-            def __init__(self, client_id):
+            fail_tls = False
+
+            def __init__(self, client_id, callback_api_version=None):
+                self.callback_api_version = callback_api_version
                 self.tls_thread = None
                 self.stop_thread = None
                 self.connect_timeout = None
@@ -356,6 +551,8 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
             def tls_set(self):
                 self.tls_thread = threading.current_thread()
+                if self.fail_tls:
+                    raise ssl.SSLError("invalid CA store")
 
             def connect_async(self, host, port, keepalive):
                 self.connect_args = (host, port, keepalive)
@@ -377,12 +574,28 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
                 result = await config_flow._async_test_mqtt_connection(
                     {"host": "broker", "port": 1883, "ssl": True}
                 )
+                Client.fail_tls = True
+                failed_result = await config_flow._async_test_mqtt_connection(
+                    {"host": "broker", "port": 1883, "ssl": True}
+                )
         finally:
             executor.shutdown(wait=True)
 
         self.assertTrue(result)
+        self.assertFalse(failed_result)
         client = clients[0]
         self.assertIsNot(client.tls_thread, main_thread)
+        callback_api_version = getattr(
+            config_flow.mqtt_client, "CallbackAPIVersion", None
+        )
+        if callback_api_version is not None:
+            self.assertEqual(
+                client.callback_api_version,
+                callback_api_version.VERSION2,
+            )
         self.assertEqual(client.connect_timeout, 10)
         self.assertIsNot(client.disconnect_thread, main_thread)
         self.assertIsNot(client.stop_thread, main_thread)
+        self.assertEqual(len(clients), 2)
+        self.assertIsNot(clients[1].disconnect_thread, main_thread)
+        self.assertIsNot(clients[1].stop_thread, main_thread)
