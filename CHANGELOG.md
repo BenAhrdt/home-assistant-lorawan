@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.62 - 2026-12-10
+
+- Konfigurierte zusammengesetzte Climate-Entitäten bleiben auch zwischen
+  Uplinks verfügbar. Aktuelle oder bestätigte Werte dürfen dabei weiterhin
+  unbekannt bzw. veraltet sein; der separate Geräte-Online-Status bleibt
+  unverändert.
+- Der Blueprint zur Downlink-Rückmeldung protokolliert erwartete Starts
+  während des dauerhaften Überwachungslaufs nicht mehr als Warnung.
+
 ## 0.1.61 - 2026-12-09
 
 - Der vollständige Config-Entry-Aktivierungspfad einschließlich früher

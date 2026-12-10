@@ -70,8 +70,8 @@ class LoRaWANClimate(ClimateEntity):
 
     @property
     def available(self) -> bool:
-        """Use the device's uplink timeout as availability."""
-        return self.runtime.is_device_online(self.dev_eui)
+        """Keep the configured climate entity available between uplinks."""
+        return True
 
     @property
     def native_current_temperature(self) -> float | None:

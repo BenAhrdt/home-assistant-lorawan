@@ -642,7 +642,7 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             hass=SimpleNamespace(
                 states=SimpleNamespace(get=lambda entity_id: states.get(entity_id))
             ),
-            is_device_online=lambda dev_eui: True,
+            is_device_online=lambda dev_eui: False,
         )
         entity = LoRaWANClimate(
             runtime,
@@ -654,6 +654,7 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         entity.hass = runtime.hass
+        self.assertTrue(entity.available)
         self.assertEqual(entity.native_current_temperature, 20.5)
         self.assertEqual(entity.native_target_temperature, 21.0)
         self.assertEqual(entity._attr_native_temperature_unit, "°C")
