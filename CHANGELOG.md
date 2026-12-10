@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.63 - 2026-12-10
+
+- Paho-MQTT-Subscribe-Ergebnisse werden korrekt als Fehlercode und Message-ID
+  verarbeitet. Erfolgreiche Abonnements erzeugen dadurch keine falschen
+  MQTT-Fehlerwarnungen mehr.
+
 ## 0.1.62 - 2026-12-10
 
 - Konfigurierte zusammengesetzte Climate-Entitäten bleiben auch zwischen

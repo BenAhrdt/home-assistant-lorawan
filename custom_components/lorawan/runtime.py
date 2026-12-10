@@ -1259,6 +1259,8 @@ def _new_mqtt_client(client_id: str) -> mqtt_client.Client:
 
 def _raise_on_mqtt_error(operation: str, result: Any) -> None:
     """Turn an immediate Paho error code into a setup/reconnect exception."""
+    if isinstance(result, tuple):
+        result = result[0] if result else None
     if result is not None and result != mqtt_client.MQTT_ERR_SUCCESS:
         raise ConnectionError(f"MQTT {operation} failed with code {result}")
 

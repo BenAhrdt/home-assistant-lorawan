@@ -553,6 +553,10 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
             def subscribe(self, topic):
                 self.subscriptions.append(topic)
+                return (
+                    runtime_module.mqtt_client.MQTT_ERR_SUCCESS,
+                    len(self.subscriptions),
+                )
 
             def disconnect(self):
                 self.disconnect_thread = threading.current_thread()
@@ -613,6 +617,7 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             client.on_connect(client, None, {}, 0)
             await asyncio.sleep(0)
             self.assertTrue(runtime.connected)
+            self.assertIsNone(runtime.last_error)
             client.on_disconnect(client, None, {}, 1, None)
             await asyncio.sleep(0)
             self.assertFalse(runtime.connected)
