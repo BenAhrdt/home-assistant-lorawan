@@ -2007,9 +2007,9 @@ class LoRaWANPanel extends HTMLElement {
     if (saveButton) saveButton.textContent = this._t("saving");
     try {
       await this._hass.callService("lorawan", "configure_device", this._deviceSettingsPayload(hours));
-      await this._waitForConfiguredEntities();
+      const device = await this._waitForConfiguredEntities();
       this._deviceSettings = null;
-      await this._loadDevices();
+      if (!device) await this._loadDevices();
       await this._loadStatus();
     } catch (error) {
       this._deviceSettings.saving = false;
@@ -2055,13 +2055,29 @@ class LoRaWANPanel extends HTMLElement {
     const composedPrefix = `${this._deviceSettings.entryId}_${cleanDevEui}_`;
     const composedDomains = ["climate", "cover", "light", "humidifier", "lock", "lawn_mower", "vacuum"];
     let matchingDevice = null;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
+    // Runtime settings are applied in place.  A short targeted retry remains
+    // only for Home Assistant's entity-platform add callback, not for a full
+    // ConfigEntry reload.
+    for (let attempt = 0; attempt < 8; attempt += 1) {
       try {
-        const response = await this._hass.callWS({ type: "lorawan/devices" });
-        this._devices = response.devices || [];
-        matchingDevice = this._devices.find((device) =>
+        const response = await this._hass.callWS({
+          type: "lorawan/devices",
+          entry_id: this._deviceSettings.entryId,
+          dev_eui: this._deviceSettings.devEui,
+        });
+        const targetedDevices = response.devices || [];
+        const cleanTarget = this._deviceSettings.devEui.replace(/[:-]/g, "").toUpperCase();
+        this._devices = this._devices
+          .filter((device) => !(
+            device.entry_id === this._deviceSettings.entryId
+            && (device.identifiers || []).some((identifier) =>
+              identifier.replace(/[:-]/g, "").toUpperCase() === cleanTarget
+            )
+          ))
+          .concat(targetedDevices);
+        matchingDevice = targetedDevices.find((device) =>
           device.entry_id === this._deviceSettings.entryId
-          && (device.identifiers || []).some((identifier) => identifier.replace(/[:-]/g, "").toUpperCase() === this._deviceSettings.devEui.replace(/[:-]/g, "").toUpperCase())
+          && (device.identifiers || []).some((identifier) => identifier.replace(/[:-]/g, "").toUpperCase() === cleanTarget)
         );
         const present = new Set((matchingDevice?.available_entities || []).map((entity) => entity.unique_id));
         const presentComposed = [...present].filter((uniqueId) =>
@@ -2074,7 +2090,7 @@ class LoRaWANPanel extends HTMLElement {
       } catch (_error) {
         // The config entry can be briefly unavailable while Home Assistant reloads it.
       }
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, 125));
     }
     return matchingDevice;
   }

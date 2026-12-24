@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import ast
 import asyncio
+from datetime import UTC, datetime
 import ssl
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, patch
 
@@ -19,7 +20,38 @@ INTEGRATION = ROOT / "custom_components" / "lorawan"
 
 try:
     from homeassistant.components.climate import ClimateEntity
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from homeassistant.config_entries import ConfigEntry, SOURCE_USER
+
+    try:
+        from pytest_homeassistant_custom_component.common import MockConfigEntry
+    except ImportError:
+        class MockConfigEntry(ConfigEntry):
+            """Minimal current-Core replacement for the outdated test plugin."""
+
+            def __init__(
+                self,
+                *,
+                domain,
+                data,
+                entry_id=None,
+                options=None,
+                title=None,
+                **kwargs,
+            ):
+                super().__init__(
+                    domain=domain,
+                    data=data,
+                    options=options or {},
+                    title=title or domain,
+                    source=SOURCE_USER,
+                    version=1,
+                    minor_version=1,
+                    discovery_keys=MappingProxyType({}),
+                    subentries_data=None,
+                    unique_id=None,
+                    created_at=datetime.now(UTC),
+                    modified_at=datetime.now(UTC),
+                )
 
     HA_AVAILABLE = True
 except ImportError:
@@ -88,6 +120,10 @@ class SourceContractTests(unittest.TestCase):
         self.assertNotIn("device_registry.devices.get_devices_for_config_entry_id", init_source)
         self.assertNotIn("async_get_device(", init_source)
         self.assertIn("async_entries_for_config_entry", init_source)
+        self.assertIn(
+            "async_entries_for_config_entry",
+            (INTEGRATION / "entity_migrations.py").read_text(encoding="utf-8"),
+        )
         self.assertIn("async_get_device_by_identifier", init_source)
         self.assertIn("async_get_device_by_identifier", scheduler_source)
         self.assertNotIn("_attr_temperature_unit", climate_source)
@@ -369,7 +405,12 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
             loop=loop,
             data={},
             is_running=True,
-            config=SimpleNamespace(config_dir="/tmp/lorawan-ha-activation"),
+            config=SimpleNamespace(
+                config_dir="/tmp/lorawan-ha-activation",
+                path=lambda *parts: str(
+                    Path("/tmp/lorawan-ha-activation", *parts)
+                ),
+            ),
             config_entries=ConfigEntries(),
             async_add_executor_job=async_add_executor_job,
             async_create_task=asyncio.create_task,
@@ -579,7 +620,10 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         hass = SimpleNamespace(
             loop=loop,
             data={},
-            config=SimpleNamespace(config_dir="/tmp/lorawan-ha-compat"),
+            config=SimpleNamespace(
+                config_dir="/tmp/lorawan-ha-compat",
+                path=lambda *parts: str(Path("/tmp/lorawan-ha-compat", *parts)),
+            ),
             async_add_executor_job=async_add_executor_job,
             async_create_task=asyncio.create_task,
         )

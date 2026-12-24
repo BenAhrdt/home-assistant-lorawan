@@ -109,7 +109,7 @@ class BridgeTests(unittest.TestCase):
         )
         outer = self
         class Store:
-            def __init__(self, *args):
+            def __init__(self, *args, **kwargs):
                 pass
             async def async_load(self):
                 return outer.saved

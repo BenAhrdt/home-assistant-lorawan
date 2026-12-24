@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from homeassistant.components.climate import ClimateEntity
@@ -14,11 +13,9 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
+from .composite import setup_dynamic_composed_entities
 from .const import CONF_DEVICE_CLIMATE_ENTITIES, DOMAIN, device_identifier
 from .runtime import LoRaWANRuntime
-
-_LOGGER = logging.getLogger(__name__)
-
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -27,18 +24,15 @@ async def async_setup_entry(
 ) -> None:
     """Set up manually composed climate entities."""
     runtime: LoRaWANRuntime = hass.data[DOMAIN][entry.entry_id]
-    config = dict(entry.data)
-    config.update(entry.options)
-    entities: list[LoRaWANClimate] = []
-    for configured_dev_eui, definitions in (config.get(CONF_DEVICE_CLIMATE_ENTITIES) or {}).items():
-        dev_eui = str(configured_dev_eui).replace(":", "").replace("-", "").upper()
-        if not isinstance(definitions, list):
-            continue
-        for definition in definitions:
-            if isinstance(definition, dict) and definition.get("id"):
-                entities.append(LoRaWANClimate(runtime, dev_eui, definition))
-    _LOGGER.debug("Setting up %d composed LoRaWAN climate entities", len(entities))
-    async_add_entities(entities)
+    setup_dynamic_composed_entities(
+        hass,
+        entry,
+        runtime,
+        async_add_entities,
+        CONF_DEVICE_CLIMATE_ENTITIES,
+        "climate",
+        LoRaWANClimate,
+    )
 
 
 class LoRaWANClimate(ClimateEntity):

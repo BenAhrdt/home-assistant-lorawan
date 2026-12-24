@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from copy import deepcopy
 import importlib.util
+import logging
 from pathlib import Path
 import sys
 import types
@@ -96,7 +97,21 @@ class NetworkTests(unittest.TestCase):
         tree = ast.parse((ROOT / "runtime.py").read_text())
         runtime_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LoRaWANRuntime")
         methods = [n for n in runtime_class.body if isinstance(n, ast.AsyncFunctionDef) and n.name in {"async_load_cache", "async_save_cache"}]
-        namespace = {"deque": deque, "UPLINK_HISTORY_LIMIT": 20}
+        class Logger:
+            def isEnabledFor(self, _level):
+                return False
+
+        def record_performance(_operation, _started):
+            return None
+
+        namespace = {
+            "deque": deque,
+            "UPLINK_HISTORY_LIMIT": 20,
+            "deepcopy": deepcopy,
+            "_LOGGER": Logger(),
+            "logging": logging,
+            "record_performance": record_performance,
+        }
         exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])), "cache", "exec"), namespace)
         class Store:
             data = {"uplinks_by_device": {"AABB": [{"f_cnt": i} for i in range(25)]}}
@@ -105,7 +120,11 @@ class NetworkTests(unittest.TestCase):
             async def async_save(self, data):
                 self.data = deepcopy(data)
         store = Store()
-        runtime = types.SimpleNamespace(_store=store)
+        runtime = types.SimpleNamespace(
+            _store=store,
+            _record_performance=record_performance,
+            _performance_enabled=False,
+        )
         asyncio.run(namespace["async_load_cache"](runtime))
         self.assertEqual(len(runtime.uplinks_by_device["AABB"]), 20)
         asyncio.run(namespace["async_save_cache"](runtime))

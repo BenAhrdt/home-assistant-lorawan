@@ -13,16 +13,38 @@ from .models import LoRaWANDevice, LoRaWANMessage, LoRaWANValue
 DEVICE_TYPE_KEYS = ("DeviceType", "Device", "Hardware_mode", "model_id")
 
 
-def normalize_message(topic: str, payload: dict[str, Any]) -> LoRaWANMessage | None:
+def normalize_message(
+    topic: str,
+    payload: dict[str, Any],
+    *,
+    include_raw: bool = True,
+    include_remaining: bool = True,
+) -> LoRaWANMessage | None:
     """Normalize one MQTT message from a supported LoRaWAN network server."""
     if topic.startswith("v3/") or "end_device_ids" in payload:
-        return _normalize_ttn(topic, payload)
+        return _normalize_ttn(
+            topic,
+            payload,
+            include_raw=include_raw,
+            include_remaining=include_remaining,
+        )
     if topic.startswith("application/") or "deviceInfo" in payload:
-        return _normalize_chirpstack(topic, payload)
+        return _normalize_chirpstack(
+            topic,
+            payload,
+            include_raw=include_raw,
+            include_remaining=include_remaining,
+        )
     return None
 
 
-def _normalize_ttn(topic: str, payload: dict[str, Any]) -> LoRaWANMessage | None:
+def _normalize_ttn(
+    topic: str,
+    payload: dict[str, Any],
+    *,
+    include_raw: bool,
+    include_remaining: bool,
+) -> LoRaWANMessage | None:
     message_type = topic.rsplit("/", 1)[-1]
     ids = payload.get("end_device_ids") or {}
     uplink = payload.get("uplink_message") or {}
@@ -56,29 +78,40 @@ def _normalize_ttn(topic: str, payload: dict[str, Any]) -> LoRaWANMessage | None
     }
     attributes.update(_ttn_radio_attributes(uplink))
 
+    remaining_payload = (
+        _without_paths(
+            payload,
+            (
+                ("uplink_message", "decoded_payload"),
+                ("uplink_message", "frm_payload"),
+            ),
+        )
+        if include_remaining
+        else None
+    )
     return LoRaWANMessage(
         topic=topic,
         message_type=message_type,
         device=device,
         decoded=_flatten_values(decoded_payload),
-        raw=_raw_values(
-            payload=uplink.get("frm_payload"),
-            raw_json=payload,
-        ),
-        remaining=_remaining_values(
-            raw_json=_without_paths(
-                payload,
-                (
-                    ("uplink_message", "decoded_payload"),
-                    ("uplink_message", "frm_payload"),
-                ),
-            )
-        ),
+        raw=_raw_values(payload=uplink.get("frm_payload"), raw_json=payload)
+        if include_raw
+        else [],
+        remaining=_remaining_values(raw_json=remaining_payload)
+        if include_remaining
+        else [],
         attributes=_compact(attributes),
+        remaining_payload=remaining_payload,
     )
 
 
-def _normalize_chirpstack(topic: str, payload: dict[str, Any]) -> LoRaWANMessage | None:
+def _normalize_chirpstack(
+    topic: str,
+    payload: dict[str, Any],
+    *,
+    include_raw: bool,
+    include_remaining: bool,
+) -> LoRaWANMessage | None:
     message_type = topic.rsplit("/", 1)[-1]
     info = payload.get("deviceInfo") or {}
     decoded_payload = payload.get("object") or {}
@@ -109,25 +142,30 @@ def _normalize_chirpstack(topic: str, payload: dict[str, Any]) -> LoRaWANMessage
     }
     attributes.update(_chirpstack_radio_attributes(payload))
 
+    remaining_payload = (
+        _without_paths(
+            payload,
+            (
+                ("object",),
+                ("data",),
+            ),
+        )
+        if include_remaining
+        else None
+    )
     return LoRaWANMessage(
         topic=topic,
         message_type=message_type,
         device=device,
         decoded=_flatten_values(decoded_payload),
-        raw=_raw_values(
-            payload=payload.get("data"),
-            raw_json=payload,
-        ),
-        remaining=_remaining_values(
-            raw_json=_without_paths(
-                payload,
-                (
-                    ("object",),
-                    ("data",),
-                ),
-            )
-        ),
+        raw=_raw_values(payload=payload.get("data"), raw_json=payload)
+        if include_raw
+        else [],
+        remaining=_remaining_values(raw_json=remaining_payload)
+        if include_remaining
+        else [],
         attributes=_compact(attributes),
+        remaining_payload=remaining_payload,
     )
 
 

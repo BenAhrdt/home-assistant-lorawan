@@ -13,6 +13,7 @@ from homeassistant.core import callback
 from .const import (
     DOMAIN,
     SIGNAL_UPDATE_ENTITY,
+    signal_for_entry,
     device_identifier,
 )
 from .models import LoRaWANDevice, LoRaWANValue
@@ -105,7 +106,7 @@ class LoRaWANEntity(Entity):
         """Register update listener."""
         self._unsub_update = async_dispatcher_connect(
             self.hass,
-            SIGNAL_UPDATE_ENTITY,
+            signal_for_entry(SIGNAL_UPDATE_ENTITY, self.runtime.entry.entry_id),
             self._handle_update_signal,
         )
 

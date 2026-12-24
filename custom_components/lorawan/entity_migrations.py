@@ -20,7 +20,17 @@ def migrate_last_open_duration_units(
     """
     private_domain = "sensor.private"
     migrated = 0
-    for entry in registry.entities.values():
+    try:
+        from homeassistant.helpers import entity_registry as er
+    except ImportError:  # pragma: no cover - only for dependency-free unit tests
+        entries = registry.entities.values()
+    else:
+        try:
+            entries = er.async_entries_for_config_entry(registry, config_entry_id)
+        except AttributeError:  # pragma: no cover - lightweight test doubles
+            entries = registry.entities.values()
+
+    for entry in entries:
         if (
             entry.platform != domain
             or entry.config_entry_id != config_entry_id

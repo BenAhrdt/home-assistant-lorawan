@@ -66,3 +66,9 @@ SIGNAL_REMOVE_DOWNLINK_CONTROL = f"{DOMAIN}_remove_downlink_control"
 SIGNAL_DEVICE_ADDED = f"{DOMAIN}_device_added"
 SIGNAL_UPDATE_ENTITY = f"{DOMAIN}_update_entity"
 SIGNAL_UPDATE_DOWNLINK_CONTROLS = f"{DOMAIN}_update_downlink_controls"
+SIGNAL_UPDATE_COMPOSITE_ENTITIES = f"{DOMAIN}_update_composite_entities"
+
+
+def signal_for_entry(signal: str, entry_id: str) -> str:
+    """Return a dispatcher signal private to one config entry."""
+    return f"{signal}_{entry_id}"

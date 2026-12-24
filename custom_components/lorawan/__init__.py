@@ -26,6 +26,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_CONNECTION_COLOR,
@@ -54,6 +55,7 @@ from .const import (
     DOMAIN,
     PLATFORMS,
     SIGNAL_DEVICE_ADDED,
+    signal_for_entry,
     device_identifier,
 )
 from .downlinks import (
@@ -70,6 +72,9 @@ SERVICE_CONFIGURE_DEVICE = "configure_device"
 SERVICE_CONFIGURE_DOWNLINK_PROFILES = "configure_downlink_profiles"
 _LOGGER = logging.getLogger(__name__)
 GLOBAL_SETUP_DONE = f"{DOMAIN}_global_setup_done"
+PANEL_SETTINGS_DATA = f"{DOMAIN}_panel_settings_data"
+PANEL_SETTINGS_STORE = f"{DOMAIN}_panel_settings_store"
+PANEL_SETTINGS_VERSION = 1
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -78,6 +83,20 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Set up the LoRaWAN sidebar panel."""
     if hass.data.get(GLOBAL_SETUP_DONE):
         return True
+
+    # Kachelwerte are presentation state.  Keep them out of ConfigEntry data so
+    # changing a tile never causes a runtime reload or an MQTT reconnect.
+    hass.data[PANEL_SETTINGS_DATA] = {}
+    if hasattr(hass, "config"):
+        panel_store = Store(
+            hass,
+            PANEL_SETTINGS_VERSION,
+            f"{DOMAIN}_panel_settings",
+            serialize_in_event_loop=False,
+        )
+        panel_data = await panel_store.async_load() or {}
+        hass.data[PANEL_SETTINGS_STORE] = panel_store
+        hass.data[PANEL_SETTINGS_DATA] = dict(panel_data.get("entries") or {})
 
     async def async_configure_mqtt_service(call: ServiceCall) -> None:
         await _async_configure_mqtt(hass, call)
@@ -101,7 +120,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         config={
             "_panel_custom": {
                 "name": "lorawan-panel",
-                "module_url": f"{PANEL_STATIC_URL}/panel.js?v=0.1.36",
+                "module_url": f"{PANEL_STATIC_URL}/panel.js?v=0.1.64",
                 "embed_iframe": False,
             }
         },
@@ -197,7 +216,11 @@ async def _async_configure_mqtt(hass: HomeAssistant, call: ServiceCall) -> None:
         data[CONF_PASSWORD] = call.data[CONF_PASSWORD]
     elif not call.data.get(CONF_USERNAME):
         data[CONF_PASSWORD] = ""
-    hass.config_entries.async_update_entry(entry, data=data)
+    if data != entry.data:
+        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        if runtime is not None:
+            runtime.apply_entry_data(data, entry.options)
+        hass.config_entries.async_update_entry(entry, data=data)
 
 
 async def _async_configure_device(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -212,37 +235,43 @@ async def _async_configure_device(hass: HomeAssistant, call: ServiceCall) -> Non
         (item for item in entries if item.entry_id == requested_entry_id),
         entries[0],
     )
+    dev_eui = _clean_dev_eui(call.data["dev_eui"])
     data = dict(entry.data)
-    overrides = dict(data.get(CONF_DEVICE_OFFLINE_AFTER_HOURS) or {})
-    overrides[_clean_dev_eui(call.data["dev_eui"])] = call.data[CONF_OFFLINE_AFTER_HOURS]
-    data[CONF_DEVICE_OFFLINE_AFTER_HOURS] = overrides
-    raw_overrides = dict(data.get(CONF_DEVICE_CREATE_RAW_SENSORS) or {})
-    raw_overrides[_clean_dev_eui(call.data["dev_eui"])] = call.data[
-        CONF_CREATE_RAW_SENSORS
-    ]
-    data[CONF_DEVICE_CREATE_RAW_SENSORS] = raw_overrides
-    remaining_overrides = dict(data.get(CONF_DEVICE_CREATE_REMAINING_SENSORS) or {})
-    remaining_overrides[_clean_dev_eui(call.data["dev_eui"])] = call.data[
-        CONF_CREATE_REMAINING_SENSORS
-    ]
-    data[CONF_DEVICE_CREATE_REMAINING_SENSORS] = remaining_overrides
-    tile_value_overrides = dict(data.get(CONF_DEVICE_TILE_VALUES) or {})
-    tile_value_overrides[_clean_dev_eui(call.data["dev_eui"])] = list(
-        call.data[CONF_DEVICE_TILE_VALUES]
+    _set_device_override(
+        data,
+        CONF_DEVICE_OFFLINE_AFTER_HOURS,
+        dev_eui,
+        call.data[CONF_OFFLINE_AFTER_HOURS],
+        data.get(CONF_OFFLINE_AFTER_HOURS, DEFAULT_OFFLINE_AFTER_HOURS),
     )
-    data[CONF_DEVICE_TILE_VALUES] = tile_value_overrides
+    _set_device_override(
+        data,
+        CONF_DEVICE_CREATE_RAW_SENSORS,
+        dev_eui,
+        call.data[CONF_CREATE_RAW_SENSORS],
+        data.get(CONF_CREATE_RAW_SENSORS, True),
+    )
+    _set_device_override(
+        data,
+        CONF_DEVICE_CREATE_REMAINING_SENSORS,
+        dev_eui,
+        call.data[CONF_CREATE_REMAINING_SENSORS],
+        data.get(CONF_CREATE_REMAINING_SENSORS, False),
+    )
     if CONF_DEVICE_CLIMATE_ENTITIES in call.data:
-        climate_overrides = dict(data.get(CONF_DEVICE_CLIMATE_ENTITIES) or {})
-        climate_overrides[_clean_dev_eui(call.data["dev_eui"])] = list(
-            call.data[CONF_DEVICE_CLIMATE_ENTITIES]
+        _set_device_list_override(
+            data,
+            CONF_DEVICE_CLIMATE_ENTITIES,
+            dev_eui,
+            call.data[CONF_DEVICE_CLIMATE_ENTITIES],
         )
-        data[CONF_DEVICE_CLIMATE_ENTITIES] = climate_overrides
     if CONF_DEVICE_COVER_ENTITIES in call.data:
-        cover_overrides = dict(data.get(CONF_DEVICE_COVER_ENTITIES) or {})
-        cover_overrides[_clean_dev_eui(call.data["dev_eui"])] = list(
-            call.data[CONF_DEVICE_COVER_ENTITIES]
+        _set_device_list_override(
+            data,
+            CONF_DEVICE_COVER_ENTITIES,
+            dev_eui,
+            call.data[CONF_DEVICE_COVER_ENTITIES],
         )
-        data[CONF_DEVICE_COVER_ENTITIES] = cover_overrides
     for config_key in (
         CONF_DEVICE_LIGHT_ENTITIES,
         CONF_DEVICE_HUMIDIFIER_ENTITIES,
@@ -251,12 +280,33 @@ async def _async_configure_device(hass: HomeAssistant, call: ServiceCall) -> Non
         CONF_DEVICE_VACUUM_ENTITIES,
     ):
         if config_key in call.data:
-            entity_overrides = dict(data.get(config_key) or {})
-            entity_overrides[_clean_dev_eui(call.data["dev_eui"])] = list(
-                call.data[config_key]
+            _set_device_list_override(
+                data,
+                config_key,
+                dev_eui,
+                call.data[config_key],
             )
-            data[config_key] = entity_overrides
-    hass.config_entries.async_update_entry(entry, data=data)
+
+    settings = hass.data.setdefault(PANEL_SETTINGS_DATA, {})
+    entry_settings = dict(settings.get(entry.entry_id) or {})
+    tile_values = list(call.data[CONF_DEVICE_TILE_VALUES])
+    legacy_tile_values = (
+        (entry.data.get(CONF_DEVICE_TILE_VALUES) or {}).get(dev_eui, [])
+    )
+    current_tile_values = entry_settings.get(dev_eui, legacy_tile_values)
+    if current_tile_values != tile_values:
+        entry_settings[dev_eui] = tile_values
+        settings[entry.entry_id] = entry_settings
+        panel_store = hass.data.get(PANEL_SETTINGS_STORE)
+        if panel_store is not None:
+            await panel_store.async_save({"entries": deepcopy(settings)})
+
+    if data != entry.data:
+        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        if runtime is not None:
+            runtime.apply_entry_data(data, entry.options)
+            _sync_diagnostic_entity_status(hass, entry, dev_eui)
+        hass.config_entries.async_update_entry(entry, data=data)
 
 
 async def _async_configure_downlink_profiles(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -277,6 +327,11 @@ async def _async_configure_downlink_profiles(hass: HomeAssistant, call: ServiceC
         data = dict(entry.data)
         data[CONF_DOWNLINK_PROFILES] = deepcopy(profiles)
         data[CONF_RESTORE_DEFAULT_PROFILES_ON_START] = restore_defaults
+        if data == entry.data:
+            continue
+        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        if runtime is not None:
+            runtime.apply_entry_data(data, entry.options)
         hass.config_entries.async_update_entry(entry, data=data)
 
 
@@ -465,7 +520,13 @@ def _network_for_device(device) -> str:
     return device.network or ("ttn" if "@" in device.application_name else "chirpstack")
 
 
-@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/devices"})
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/devices",
+        vol.Optional("entry_id"): str,
+        vol.Optional("dev_eui"): str,
+    }
+)
 @websocket_api.async_response
 async def _websocket_devices(
     hass: HomeAssistant,
@@ -478,9 +539,15 @@ async def _websocket_devices(
     entries = hass.config_entries.async_entries(DOMAIN)
     entry_indexes = {entry.entry_id: index for index, entry in enumerate(entries)}
     runtimes = hass.data.get(DOMAIN, {})
+    requested_entry_id = msg.get("entry_id")
+    requested_dev_eui = (
+        _clean_dev_eui(msg["dev_eui"]) if msg.get("dev_eui") else None
+    )
 
     devices = []
     for entry in entries:
+        if requested_entry_id and entry.entry_id != requested_entry_id:
+            continue
         runtime: LoRaWANRuntime | None = runtimes.get(entry.entry_id)
         registry_devices = dr.async_entries_for_config_entry(
             device_registry, entry.entry_id
@@ -491,6 +558,12 @@ async def _websocket_devices(
 
         included_registry_devices = set()
         runtime_devices = runtime.devices if runtime is not None else {}
+        if requested_dev_eui is not None:
+            runtime_devices = {
+                dev_eui: runtime_device
+                for dev_eui, runtime_device in runtime_devices.items()
+                if _clean_dev_eui(dev_eui) == requested_dev_eui
+            }
         for dev_eui, runtime_device in runtime_devices.items():
             clean_dev_eui = _clean_dev_eui(dev_eui)
             registry_device = registry_by_eui.get(clean_dev_eui)
@@ -546,6 +619,10 @@ async def _websocket_devices(
                 continue
             identifiers = registry_identifiers[registry_device.id]
             if not identifiers:
+                continue
+            if requested_dev_eui is not None and requested_dev_eui not in {
+                _clean_dev_eui(identifier) for identifier in identifiers
+            }:
                 continue
             included_registry_devices.add(registry_device.id)
             dev_eui = next(iter(identifiers))
@@ -627,6 +704,7 @@ def _panel_device_payload(
     raw_overrides = config.get(CONF_DEVICE_CREATE_RAW_SENSORS) or {}
     remaining_overrides = config.get(CONF_DEVICE_CREATE_REMAINING_SENSORS) or {}
     tile_value_overrides = config.get(CONF_DEVICE_TILE_VALUES) or {}
+    panel_settings = hass.data.get(PANEL_SETTINGS_DATA, {}).get(entry.entry_id, {})
     climate_overrides = config.get(CONF_DEVICE_CLIMATE_ENTITIES) or {}
     cover_overrides = config.get(CONF_DEVICE_COVER_ENTITIES) or {}
     composite_overrides = {
@@ -639,7 +717,10 @@ def _panel_device_payload(
     available_entities = _panel_device_entities(
         hass, entity_registry, registry_device.id if registry_device else None
     )
-    selected_tile_values = tile_value_overrides.get(clean_dev_eui, [])
+    selected_tile_values = panel_settings.get(
+        clean_dev_eui,
+        tile_value_overrides.get(clean_dev_eui, []),
+    )
     entities_by_id = {value["entity_id"]: value for value in available_entities}
     dev_eui = runtime_device.dev_eui if runtime_device else next(iter(identifiers))
     return {
@@ -714,7 +795,7 @@ def _panel_device_entities(hass, entity_registry, device_id) -> list[dict]:
     if not device_id:
         return []
     entities = []
-    for entity in entity_registry.entities.values():
+    for entity in er.async_entries_for_device(entity_registry, device_id):
         if entity.device_id != device_id or entity.disabled_by is not None:
             continue
         state = hass.states.get(entity.entity_id)
@@ -812,22 +893,32 @@ async def _websocket_subscribe_devices(
 ) -> None:
     """Subscribe the frontend to LoRaWAN device changes."""
 
-    @callback
-    def async_device_added(entry_id: str, dev_eui: str) -> None:
-        connection.send_event(
-            msg["id"],
-            {
-                "event": "device_added",
-                "entry_id": entry_id,
-                "dev_eui": dev_eui,
-            },
+    unsubscribers = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        @callback
+        def async_device_added(dev_eui: str, entry_id: str = entry.entry_id) -> None:
+            connection.send_event(
+                msg["id"],
+                {
+                    "event": "device_added",
+                    "entry_id": entry_id,
+                    "dev_eui": dev_eui,
+                },
+            )
+
+        unsubscribers.append(
+            async_dispatcher_connect(
+                hass,
+                signal_for_entry(SIGNAL_DEVICE_ADDED, entry.entry_id),
+                async_device_added,
+            )
         )
 
-    connection.subscriptions[msg["id"]] = async_dispatcher_connect(
-        hass,
-        SIGNAL_DEVICE_ADDED,
-        async_device_added,
-    )
+    def unsubscribe() -> None:
+        for unsub in unsubscribers:
+            unsub()
+
+    connection.subscriptions[msg["id"]] = unsubscribe
     connection.send_result(msg["id"])
 
 
@@ -954,7 +1045,7 @@ def _remove_stale_downlink_entities(
     valid_unique_ids = set(runtime.downlink_controls)
     registry = er.async_get(hass)
     prefix = f"{entry.entry_id}_"
-    for entity in list(registry.entities.values()):
+    for entity in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if (
             entity.config_entry_id == entry.entry_id
             and entity.unique_id.startswith(prefix)
@@ -981,7 +1072,7 @@ def _remove_stale_climate_entities(hass: HomeAssistant, entry: ConfigEntry) -> N
     }
     registry = er.async_get(hass)
     marker = f"{entry.entry_id}_"
-    for entity in list(registry.entities.values()):
+    for entity in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if (
             entity.config_entry_id == entry.entry_id
             and entity.domain == "climate"
@@ -1005,7 +1096,7 @@ def _remove_stale_cover_entities(hass: HomeAssistant, entry: ConfigEntry) -> Non
     }
     registry = er.async_get(hass)
     marker = f"{entry.entry_id}_"
-    for entity in list(registry.entities.values()):
+    for entity in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if (
             entity.config_entry_id == entry.entry_id
             and entity.domain == "cover"
@@ -1031,7 +1122,7 @@ def _remove_stale_composed_entities(
     }
     registry = er.async_get(hass)
     marker = f"{entry.entry_id}_"
-    for entity in list(registry.entities.values()):
+    for entity in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if (
             entity.config_entry_id == entry.entry_id
             and entity.domain == domain
@@ -1043,22 +1134,34 @@ def _remove_stale_composed_entities(
 
 
 async def async_update_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload LoRaWAN when config entry options change."""
+    """Apply live settings without reloading MQTT whenever possible."""
+    _sync_entry_title(hass, entry)
+    runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if runtime is not None and runtime.apply_entry_data(entry.data, entry.options):
+        _sync_diagnostic_entity_status(hass, entry)
+        return
     _sync_diagnostic_entity_status(hass, entry)
     await hass.config_entries.async_reload(entry.entry_id)
 
 
-def _sync_diagnostic_entity_status(hass: HomeAssistant, entry: ConfigEntry) -> None:
+def _sync_diagnostic_entity_status(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    dev_eui: str | None = None,
+) -> None:
     """Enable or disable existing diagnostic entities from the configuration."""
     data = dict(entry.data)
     raw_overrides = data.get(CONF_DEVICE_CREATE_RAW_SENSORS) or {}
     remaining_overrides = data.get(CONF_DEVICE_CREATE_REMAINING_SENSORS) or {}
     registry = er.async_get(hass)
     prefix = f"{entry.entry_id}_"
-    for entity in list(registry.entities.values()):
+    clean_dev_eui = _clean_dev_eui(dev_eui) if dev_eui else None
+    for entity in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if not entity.unique_id.startswith(prefix):
             continue
         dev_eui, _, value_key = entity.unique_id[len(prefix) :].partition("_")
+        if clean_dev_eui is not None and _clean_dev_eui(dev_eui) != clean_dev_eui:
+            continue
         if value_key.startswith(("raw_", "downlink_raw_")):
             enabled = raw_overrides.get(
                 _clean_dev_eui(dev_eui), data.get(CONF_CREATE_RAW_SENSORS, True)
@@ -1082,7 +1185,7 @@ def _remove_obsolete_remaining_entities(hass: HomeAssistant, entry: ConfigEntry)
     """Remove the obsolete combined remaining-payload entity from the registry."""
     registry = er.async_get(hass)
     prefix = f"{entry.entry_id}_"
-    for entity in list(registry.entities.values()):
+    for entity in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
         if not entity.unique_id.startswith(prefix):
             continue
         _, _, value_key = entity.unique_id[len(prefix) :].partition("_")
@@ -1133,6 +1236,48 @@ async def _async_cleanup_runtime(
 def _clean_dev_eui(value: str) -> str:
     """Normalize a DevEUI for config storage."""
     return str(value or "").replace(":", "").replace("-", "").upper()
+
+
+def _set_device_override(
+    data: dict,
+    config_key: str,
+    dev_eui: str,
+    value,
+    default,
+) -> None:
+    """Store only a non-default per-device override."""
+    overrides = dict(data.get(config_key) or {})
+    if overrides.get(dev_eui) == value:
+        return
+    if value == default:
+        overrides.pop(dev_eui, None)
+    else:
+        overrides[dev_eui] = value
+    if overrides:
+        data[config_key] = overrides
+    else:
+        data.pop(config_key, None)
+
+
+def _set_device_list_override(
+    data: dict,
+    config_key: str,
+    dev_eui: str,
+    values: list,
+) -> None:
+    """Store structural definitions only when they differ from absence."""
+    overrides = dict(data.get(config_key) or {})
+    normalized = list(values)
+    if overrides.get(dev_eui) == normalized:
+        return
+    if normalized:
+        overrides[dev_eui] = normalized
+    else:
+        overrides.pop(dev_eui, None)
+    if overrides:
+        data[config_key] = overrides
+    else:
+        data.pop(config_key, None)
 
 
 def _connection_color(entry: ConfigEntry, index: int) -> str:

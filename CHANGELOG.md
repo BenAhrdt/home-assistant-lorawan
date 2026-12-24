@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.64 - 2026-12-24
+
+- Das Speichern eines Geräteeinstellungsdialogs löst bei unveränderten oder
+  rein visuellen Änderungen keinen vollständigen Config-Entry-Reload und keinen
+  MQTT-Reconnect mehr aus.
+- Gerätekachel-Auswahlen werden getrennt von der Runtime-Konfiguration
+  persistiert. Bestehende Legacy-Kacheleinstellungen, leere Auswahllisten,
+  Entity-IDs, Device-IDs und Automatisierungen bleiben erhalten.
+- Offline-Frist, Raw-/Remaining-Diagnose, Downlink-Profile und zusammengesetzte
+  Entitäten werden gezielt und möglichst live aktualisiert.
+- Unveränderte State-Werte und Attribute werden dedupliziert, Cache-Schreibvorgänge
+  gebündelt und Payload-Diagnosen bei deaktivierter Option nicht unnötig kopiert.
+- MQTT-Callbacks, Timer, Dispatcher und dynamische Entitäten sind auf den
+  korrekten Home-Assistant-Event-Loop begrenzt; Regressionstests decken
+  Home Assistant Core 2026.12.3 und Python 3.14 ab.
+
 ## 0.1.63 - 2026-12-10
 
 - Paho-MQTT-Subscribe-Ergebnisse werden korrekt als Fehlercode und Message-ID

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from copy import deepcopy
 import json
 import logging
 import re
+from time import perf_counter
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -23,13 +25,23 @@ from paho.mqtt import client as mqtt_client
 
 from .assigner import assign_value
 from .const import (
+    CONF_CONNECTION_COLOR,
     CONF_CREATE_RAW_SENSORS,
     CONF_CREATE_REMAINING_SENSORS,
+    CONF_DEVICE_CLIMATE_ENTITIES,
+    CONF_DEVICE_COVER_ENTITIES,
     CONF_DEVICE_CREATE_RAW_SENSORS,
     CONF_DEVICE_CREATE_REMAINING_SENSORS,
+    CONF_DEVICE_HUMIDIFIER_ENTITIES,
+    CONF_DEVICE_LAWN_MOWER_ENTITIES,
+    CONF_DEVICE_LIGHT_ENTITIES,
+    CONF_DEVICE_LOCK_ENTITIES,
     CONF_DEVICE_OFFLINE_AFTER_HOURS,
+    CONF_DEVICE_TILE_VALUES,
+    CONF_DEVICE_VACUUM_ENTITIES,
     CONF_DOWNLINK_PROFILES,
     CONF_OFFLINE_AFTER_HOURS,
+    CONF_RESTORE_DEFAULT_PROFILES_ON_START,
     CONF_SSL,
     DEFAULT_MQTT_PORT,
     DEFAULT_OFFLINE_AFTER_HOURS,
@@ -43,6 +55,8 @@ from .const import (
     SIGNAL_REMOVE_DOWNLINK_CONTROL,
     SIGNAL_UPDATE_DOWNLINK_CONTROLS,
     SIGNAL_UPDATE_ENTITY,
+    SIGNAL_UPDATE_COMPOSITE_ENTITIES,
+    signal_for_entry,
 )
 from .downlinks import (
     INTERNAL_BASE_PROFILE,
@@ -67,6 +81,17 @@ MQTT_RECONNECT_MIN_DELAY = 1
 MQTT_RECONNECT_MAX_DELAY = 60
 MQTT_CONNECT_TIMEOUT = 10
 MQTT_SHUTDOWN_TIMEOUT = 10
+CACHE_SAVE_DELAY = 1.0
+
+COMPOSITE_CONFIG_KEYS = {
+    "climate": "device_climate_entities",
+    "cover": "device_cover_entities",
+    "light": "device_light_entities",
+    "humidifier": "device_humidifier_entities",
+    "lock": "device_lock_entities",
+    "lawn_mower": "device_lawn_mower_entities",
+    "vacuum": "device_vacuum_entities",
+}
 
 
 class LoRaWANRuntime:
@@ -112,6 +137,8 @@ class LoRaWANRuntime:
             ).items()
         }
         self.downlink_profiles: list[dict[str, Any]] = list(config.get(CONF_DOWNLINK_PROFILES) or [])
+        self._downlink_profiles_source = self.downlink_profiles
+        self._merged_downlink_profiles = merged_profiles(self.downlink_profiles)
         self.downlink_controls: dict[str, dict[str, Any]] = {}
         self.devices: dict[str, LoRaWANDevice] = {}
         self.values: dict[str, LoRaWANValue] = {}
@@ -122,7 +149,9 @@ class LoRaWANRuntime:
         self._entity_update_handle: asyncio.Handle | None = None
         self._mqtt_client: mqtt_client.Client | None = None
         self._unsub_offline_timer: UnsubscribeCallback | None = None
-        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._cache_save_handle: asyncio.TimerHandle | None = None
+        self._cache_save_task: asyncio.Task[Any] | None = None
+        self._cache_save_pending = False
         self._stop_task: asyncio.Task[None] | None = None
         self._started = False
         self._stopping = False
@@ -143,15 +172,33 @@ class LoRaWANRuntime:
         self.last_downlink_topic: str | None = None
         self.last_seen_by_device: dict[str, str] = {}
         self.uplinks_by_device: dict[str, list[dict[str, Any]]] = {}
+        self.remaining_payload_by_device: dict[str, dict[str, Any]] = {}
         self.last_downlink_by_device: dict[str, dict[str, Any]] = {}
         self.next_downlink_by_device: dict[str, dict[str, Any]] = {}
         self.device_online_states: dict[str, bool] = {}
         self.offline_since_by_device: dict[str, str] = {}
         self.protocol_events: deque[dict[str, Any]] = deque(maxlen=250)
+        self._downlink_device_contexts: dict[str, tuple[Any, ...]] = {}
+        self._config_snapshot = deepcopy(config)
+        self._performance_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
+        self._performance = {
+            "messages": 0,
+            "duplicate_values": 0,
+            "state_update_signals": 0,
+            "entity_updates": 0,
+            "cache_saves": 0,
+            "max_pending_cache": 0,
+            "max_pending_tasks": 0,
+            "last_message_ms": None,
+            "last_entity_update_ms": None,
+            "max_entity_update_ms": None,
+            "last_cache_save_ms": None,
+        }
         self._store = Store(
             hass,
             STORAGE_VERSION,
             f"{STORAGE_KEY_PREFIX}_{entry.entry_id}",
+            serialize_in_event_loop=False,
         )
 
     @property
@@ -289,6 +336,9 @@ class LoRaWANRuntime:
                 self._entity_update_handle = None
             self._entity_update_flush_scheduled = False
             self._pending_entity_updates.clear()
+            if self._cache_save_handle is not None:
+                self._cache_save_handle.cancel()
+                self._cache_save_handle = None
 
             client = self._mqtt_client
             self._mqtt_client = None
@@ -310,7 +360,16 @@ class LoRaWANRuntime:
                 except Exception:
                     _LOGGER.exception("Failed to stop LoRaWAN MQTT client")
 
-            await self._async_wait_for_background_tasks()
+            if self._cache_save_task is not None:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(self._cache_save_task),
+                        timeout=MQTT_SHUTDOWN_TIMEOUT,
+                    )
+                except TimeoutError:
+                    self._cache_save_task.cancel()
+                    await asyncio.gather(self._cache_save_task, return_exceptions=True)
+                self._cache_save_task = None
             try:
                 await asyncio.wait_for(
                     self.async_save_cache(), timeout=MQTT_SHUTDOWN_TIMEOUT
@@ -323,44 +382,157 @@ class LoRaWANRuntime:
         finally:
             self._stop_task = None
 
-    async def _async_wait_for_background_tasks(self) -> None:
-        """Wait for cache writes already queued before unload."""
-        if not self._background_tasks:
-            return
-        tasks = tuple(self._background_tasks)
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True),
-                timeout=MQTT_SHUTDOWN_TIMEOUT,
-            )
-        except TimeoutError:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
     def _schedule_cache_save(self) -> None:
-        """Queue a cache write and retain it until it has completed."""
+        """Debounce cache writes so bursts of uplinks use one latest snapshot."""
         if self._stopping or self._stopped:
             return
-        save_cache = self.async_save_cache()
-        try:
-            task = self.hass.async_create_task(save_cache)
-        except Exception:
-            save_cache.close()
-            _LOGGER.debug("Could not schedule LoRaWAN cache save", exc_info=True)
+        self._cache_save_pending = True
+        pending = int(self._cache_save_task is not None) + int(
+            self._cache_save_handle is not None
+        )
+        if self._performance_enabled:
+            self._performance["max_pending_cache"] = max(
+                self._performance["max_pending_cache"], pending
+            )
+            self._performance["max_pending_tasks"] = max(
+                self._performance["max_pending_tasks"], self._pending_work_count()
+            )
+        if self._cache_save_task is not None or self._cache_save_handle is not None:
             return
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_task_done)
 
-    def _background_task_done(self, task: asyncio.Task[Any]) -> None:
-        """Consume cache-task exceptions so they cannot become unhandled tasks."""
-        self._background_tasks.discard(task)
+        self._cache_save_handle = self.hass.loop.call_later(
+            CACHE_SAVE_DELAY, self._start_cache_save
+        )
+
+    @callback
+    def _start_cache_save(self) -> None:
+        """Start at most one cache write for the current burst."""
+        self._cache_save_handle = None
+        if self._stopping or self._stopped or self._cache_save_task is not None:
+            return
+        self._cache_save_pending = False
+        try:
+            self._cache_save_task = self.hass.async_create_task(
+                self.async_save_cache()
+            )
+        except Exception:
+            _LOGGER.debug("Could not schedule LoRaWAN cache save", exc_info=True)
+            self._cache_save_task = None
+            self._cache_save_pending = True
+            return
+        self._cache_save_task.add_done_callback(self._cache_save_done)
+
+    def _cache_save_done(self, task: asyncio.Task[Any]) -> None:
+        """Finish one write and schedule one follow-up for newer data."""
+        if self._cache_save_task is task:
+            self._cache_save_task = None
         if task.cancelled():
             return
         try:
             task.result()
         except Exception:
             _LOGGER.exception("LoRaWAN background cache task failed")
+        if self._cache_save_pending and not self._stopping and not self._stopped:
+            self._cache_save_handle = self.hass.loop.call_later(
+                CACHE_SAVE_DELAY, self._start_cache_save
+            )
+
+    def apply_entry_data(self, data: dict[str, Any], options: dict[str, Any]) -> bool:
+        """Apply live configuration changes without stopping MQTT.
+
+        Connection credentials remain reload-required. Device thresholds,
+        diagnostics, profiles, and composed-entity definitions are all safe to
+        apply on the running event loop.
+        """
+        merged = dict(data)
+        merged.update(options or {})
+        previous = self._config_snapshot
+        changed = {
+            key
+            for key in set(previous) | set(merged)
+            if previous.get(key) != merged.get(key)
+        }
+        # Legacy tile data is intentionally ignored by the runtime. New tile
+        # settings are stored outside ConfigEntry data altogether.
+        changed.discard(CONF_DEVICE_TILE_VALUES)
+        if not changed:
+            self._config_snapshot = deepcopy(merged)
+            return True
+
+        live_keys = {
+            "name",
+            CONF_CONNECTION_COLOR,
+            CONF_OFFLINE_AFTER_HOURS,
+            CONF_CREATE_RAW_SENSORS,
+            CONF_CREATE_REMAINING_SENSORS,
+            CONF_DEVICE_OFFLINE_AFTER_HOURS,
+            CONF_DEVICE_CREATE_RAW_SENSORS,
+            CONF_DEVICE_CREATE_REMAINING_SENSORS,
+            CONF_DOWNLINK_PROFILES,
+            CONF_RESTORE_DEFAULT_PROFILES_ON_START,
+            "known_default_profile_types",
+            *COMPOSITE_CONFIG_KEYS.values(),
+        }
+        if changed - live_keys:
+            return False
+
+        self._config_snapshot = deepcopy(merged)
+        previous_device_offline_after_hours = self.device_offline_after_hours
+        new_offline_after_hours = int(
+            merged.get(CONF_OFFLINE_AFTER_HOURS, DEFAULT_OFFLINE_AFTER_HOURS)
+        )
+        new_device_offline_after_hours = {
+            _clean_dev_eui(dev_eui): int(hours)
+            for dev_eui, hours in (
+                merged.get(CONF_DEVICE_OFFLINE_AFTER_HOURS) or {}
+            ).items()
+        }
+        self.offline_after_hours = new_offline_after_hours
+        self.create_raw_sensors = bool(merged.get(CONF_CREATE_RAW_SENSORS, True))
+        self.create_remaining_sensors = bool(
+            merged.get(CONF_CREATE_REMAINING_SENSORS, False)
+        )
+        self.device_offline_after_hours = new_device_offline_after_hours
+        self.device_create_raw_sensors = {
+            _clean_dev_eui(dev_eui): bool(enabled)
+            for dev_eui, enabled in (
+                merged.get(CONF_DEVICE_CREATE_RAW_SENSORS) or {}
+            ).items()
+        }
+        self.device_create_remaining_sensors = {
+            _clean_dev_eui(dev_eui): bool(enabled)
+            for dev_eui, enabled in (
+                merged.get(CONF_DEVICE_CREATE_REMAINING_SENSORS) or {}
+            ).items()
+        }
+
+        if CONF_OFFLINE_AFTER_HOURS in changed:
+            self._refresh_device_online_states()
+        elif CONF_DEVICE_OFFLINE_AFTER_HOURS in changed:
+            affected_devices = {
+                dev_eui
+                for dev_eui in set(previous_device_offline_after_hours)
+                | set(new_device_offline_after_hours)
+                if previous_device_offline_after_hours.get(dev_eui)
+                != new_device_offline_after_hours.get(dev_eui)
+            }
+            self._refresh_device_online_states(affected_devices)
+
+        if CONF_DOWNLINK_PROFILES in changed:
+            self.downlink_profiles = list(merged.get(CONF_DOWNLINK_PROFILES) or [])
+            self._refresh_downlink_controls()
+
+        for domain, config_key in COMPOSITE_CONFIG_KEYS.items():
+            if config_key in changed:
+                async_dispatcher_send(
+                    self.hass,
+                    signal_for_entry(
+                        SIGNAL_UPDATE_COMPOSITE_ENTITIES, self.entry.entry_id
+                    ),
+                    domain,
+                    merged.get(config_key) or {},
+                )
+        return True
 
     def send_downlink(self, network: str, device: LoRaWANDevice, profile: dict[str, Any], payload_hex: str) -> None:
         """Publish one encoded downlink through the active MQTT connection."""
@@ -406,33 +578,15 @@ class LoRaWANRuntime:
         if self._stopping or self._stopped or client is not self._mqtt_client:
             return
         if result_code != 0:
-            self.connected = False
-            self.last_error = f"MQTT connection failed with code {result_code}"
             _LOGGER.warning("LoRaWAN MQTT connection failed with code %s", result_code)
             self._call_soon_threadsafe(
-                self._record_protocol_event,
-                "error",
-                "connection",
-                "MQTT-Verbindung fehlgeschlagen",
-                f"Broker {self.host}:{self.port}, Fehlercode {result_code}",
+                self._async_mqtt_connection_failed,
+                result_code,
             )
             return
 
-        self.connected = True
-        self.last_error = None
-        self.last_connected_at = _utc_now()
-        disconnected_at = _parse_utc(self.last_disconnected_at)
-        duration = (
-            _format_duration((datetime.now(UTC) - disconnected_at).total_seconds())
-            if disconnected_at else None
-        )
         self._call_soon_threadsafe(
-            self._record_protocol_event,
-            "info",
-            "connection",
-            "MQTT verbunden",
-            f"Broker {self.host}:{self.port}"
-            + (f", Unterbrechung {duration}" if duration else ""),
+            self._async_mqtt_connected,
         )
         for topic_filter in self.topic_filters:
             if self._stopping or self._stopped:
@@ -441,18 +595,15 @@ class LoRaWANRuntime:
                 subscribe_result = client.subscribe(topic_filter)
                 _raise_on_mqtt_error("subscribe", subscribe_result)
             except Exception as err:  # noqa: BLE001 - Paho callback must not escape
-                self.last_error = f"MQTT subscribe failed: {err}"
                 _LOGGER.warning(
                     "Could not subscribe to LoRaWAN MQTT topic filter %s: %s",
                     topic_filter,
                     err,
                 )
                 self._call_soon_threadsafe(
-                    self._record_protocol_event,
-                    "error",
-                    "connection",
-                    "MQTT-Abonnement fehlgeschlagen",
-                    f"Topic {topic_filter}: {err}",
+                    self._async_mqtt_subscribe_failed,
+                    topic_filter,
+                    str(err),
                 )
                 continue
             _LOGGER.debug("Subscribed to LoRaWAN MQTT topic filter %s", topic_filter)
@@ -469,18 +620,11 @@ class LoRaWANRuntime:
         # Paho callback API v1 passes only rc; v2 passes disconnect flags,
         # reason code, and properties.
         result_code = args[0] if len(args) == 1 else args[1] if len(args) >= 2 else 0
-        self.connected = False
-        self.last_disconnected_at = _utc_now()
         if result_code:
-            self.last_error = f"MQTT disconnected with code {result_code}"
             _LOGGER.warning("LoRaWAN MQTT disconnected with code %s", result_code)
         self._call_soon_threadsafe(
-            self._record_protocol_event,
-            "warning" if result_code else "info",
-            "connection",
-            "MQTT-Verbindung getrennt",
-            f"Broker {self.host}:{self.port}"
-            + (f", Fehlercode {result_code}" if result_code else ""),
+            self._async_mqtt_disconnected,
+            result_code,
         )
 
     def _on_mqtt_message(
@@ -495,8 +639,11 @@ class LoRaWANRuntime:
         try:
             payload = msg.payload.decode("utf-8")
         except UnicodeDecodeError as err:
-            self.last_error = f"Non-UTF-8 payload on {msg.topic}"
             _LOGGER.warning("Ignoring non-UTF-8 LoRaWAN MQTT payload on %s: %s", msg.topic, err)
+            self._call_soon_threadsafe(
+                self._async_set_last_error,
+                f"Non-UTF-8 payload on {msg.topic}",
+            )
             return
 
         self._call_soon_threadsafe(
@@ -508,6 +655,7 @@ class LoRaWANRuntime:
     @callback
     def _async_message_received(self, topic: str, raw_payload: str) -> None:
         """Handle one MQTT message."""
+        started = perf_counter() if self._performance_enabled else None
         if self._stopping or self._stopped:
             return
         try:
@@ -522,7 +670,21 @@ class LoRaWANRuntime:
             self._store_downlink_event(topic, raw_payload, downlink_event)
             return
 
-        normalized = normalize_message(topic, payload)
+        dev_eui = _payload_dev_eui(topic, payload)
+        normalized = normalize_message(
+            topic,
+            payload,
+            include_raw=(
+                self.create_raw_sensors_for_device(dev_eui)
+                if dev_eui
+                else True
+            ),
+            include_remaining=(
+                self.create_remaining_sensors_for_device(dev_eui)
+                if dev_eui
+                else True
+            ),
+        )
         if normalized is None:
             self.unsupported_message_count += 1
             self.last_error = f"Unsupported LoRaWAN message on {topic}"
@@ -530,6 +692,8 @@ class LoRaWANRuntime:
             return
 
         self.message_count += 1
+        if self._performance_enabled:
+            self._performance["messages"] += 1
         self.last_message_at = _utc_now()
         self.last_topic = topic
         network = normalized.attributes.get("network")
@@ -544,6 +708,79 @@ class LoRaWANRuntime:
             }
         )
         self._store_message(normalized)
+        self._record_performance("message", started)
+
+    @callback
+    def _async_mqtt_connected(self) -> None:
+        """Update MQTT connection state on Home Assistant's event loop."""
+        if self._stopping or self._stopped:
+            return
+        self.connected = True
+        self.last_error = None
+        self.last_connected_at = _utc_now()
+        disconnected_at = _parse_utc(self.last_disconnected_at)
+        duration = (
+            _format_duration((datetime.now(UTC) - disconnected_at).total_seconds())
+            if disconnected_at
+            else None
+        )
+        self._record_protocol_event(
+            "info",
+            "connection",
+            "MQTT verbunden",
+            f"Broker {self.host}:{self.port}"
+            + (f", Unterbrechung {duration}" if duration else ""),
+        )
+
+    @callback
+    def _async_mqtt_connection_failed(self, result_code: int) -> None:
+        """Record a failed MQTT connection on the HA event loop."""
+        if self._stopping or self._stopped:
+            return
+        self.connected = False
+        self.last_error = f"MQTT connection failed with code {result_code}"
+        self._record_protocol_event(
+            "error",
+            "connection",
+            "MQTT-Verbindung fehlgeschlagen",
+            f"Broker {self.host}:{self.port}, Fehlercode {result_code}",
+        )
+
+    @callback
+    def _async_mqtt_subscribe_failed(self, topic_filter: str, error: str) -> None:
+        """Record a subscription failure on the HA event loop."""
+        if self._stopping or self._stopped:
+            return
+        self.last_error = f"MQTT subscribe failed: {error}"
+        self._record_protocol_event(
+            "error",
+            "connection",
+            "MQTT-Abonnement fehlgeschlagen",
+            f"Topic {topic_filter}: {error}",
+        )
+
+    @callback
+    def _async_mqtt_disconnected(self, result_code: int) -> None:
+        """Record an MQTT disconnect on the HA event loop."""
+        if self._stopping or self._stopped:
+            return
+        self.connected = False
+        self.last_disconnected_at = _utc_now()
+        if result_code:
+            self.last_error = f"MQTT disconnected with code {result_code}"
+        self._record_protocol_event(
+            "warning" if result_code else "info",
+            "connection",
+            "MQTT-Verbindung getrennt",
+            f"Broker {self.host}:{self.port}"
+            + (f", Fehlercode {result_code}" if result_code else ""),
+        )
+
+    @callback
+    def _async_set_last_error(self, message: str) -> None:
+        """Set the last error on the HA event loop."""
+        if not self._stopping and not self._stopped:
+            self.last_error = message
 
     @callback
     def _store_downlink_event(
@@ -594,14 +831,15 @@ class LoRaWANRuntime:
             # is authoritative. Uplinks only initialize an empty device type.
             device.device_type = existing_device.device_type
         self.devices[device.dev_eui] = device
-        self._refresh_downlink_controls()
+        self._refresh_downlink_controls(device.dev_eui)
+        if message.remaining_payload is not None:
+            self.remaining_payload_by_device[device.dev_eui] = message.remaining_payload
         self.last_seen_by_device[device.dev_eui] = self.last_message_at or _utc_now()
         self.device_online_states[device.dev_eui] = True
         if is_new_device:
             async_dispatcher_send(
                 self.hass,
-                SIGNAL_DEVICE_ADDED,
-                self.entry.entry_id,
+                signal_for_entry(SIGNAL_DEVICE_ADDED, self.entry.entry_id),
                 device.dev_eui,
             )
         if joined:
@@ -643,7 +881,13 @@ class LoRaWANRuntime:
 
         for value in values:
             if not value.key.startswith("device_"):
-                value.attributes.update(message.attributes)
+                # All values of one uplink share the same immutable transport
+                # metadata.  Avoid copying gateway/frame metadata once per
+                # entity while keeping the existing attribute contract.
+                if value.attributes:
+                    value.attributes = {**message.attributes, **value.attributes}
+                else:
+                    value.attributes = message.attributes
             self._store_value(device, value)
         if message.message_type.casefold() in {"up", "uplink"}:
             self.uplink_scheduler.observe(device.dev_eui)
@@ -653,8 +897,12 @@ class LoRaWANRuntime:
     @callback
     def _store_value(self, device: LoRaWANDevice, value: LoRaWANValue) -> None:
         """Store one value and notify Home Assistant if needed."""
+        started = perf_counter() if self._performance_enabled else None
         entity_id = self.entity_key(device, value)
+        previous_value = self.values.get(entity_id)
+        previous_device = self.value_devices.get(entity_id)
         is_new = entity_id not in self.values
+        changed = is_new or previous_value != value or previous_device != device
         self.values[entity_id] = value
         self.value_devices[entity_id] = device
 
@@ -663,9 +911,24 @@ class LoRaWANRuntime:
         if is_new:
             self.entity_platforms[entity_id] = platform
             signal = SIGNAL_ADD_BINARY_SENSOR if platform == "binary_sensor" else SIGNAL_ADD_SENSOR
-            async_dispatcher_send(self.hass, signal, self.entry.entry_id, entity_id)
-        elif previous_platform == platform:
-            async_dispatcher_send(self.hass, SIGNAL_UPDATE_ENTITY, entity_id)
+            async_dispatcher_send(
+                self.hass,
+                signal_for_entry(signal, self.entry.entry_id),
+                entity_id,
+            )
+            self._record_performance("entity_update", started)
+        elif previous_platform == platform and changed:
+            if self._performance_enabled:
+                self._performance["state_update_signals"] += 1
+            async_dispatcher_send(
+                self.hass,
+                signal_for_entry(SIGNAL_UPDATE_ENTITY, self.entry.entry_id),
+                entity_id,
+            )
+            self._record_performance("entity_update", started)
+        elif not changed:
+            if self._performance_enabled:
+                self._performance["duplicate_values"] += 1
 
     @callback
     def _async_check_device_online_states(self, now: datetime) -> None:
@@ -676,9 +939,13 @@ class LoRaWANRuntime:
         self._schedule_cache_save()
 
     @callback
-    def _refresh_device_online_states(self) -> None:
+    def _refresh_device_online_states(
+        self, dev_euis: set[str] | None = None
+    ) -> None:
         """Update online sensors from last seen timestamps."""
         for device in self.devices.values():
+            if dev_euis is not None and device.dev_eui not in dev_euis:
+                continue
             online = self._is_device_online(device.dev_eui)
             previous = self.device_online_states.get(device.dev_eui)
             if previous is None:
@@ -951,64 +1218,89 @@ class LoRaWANRuntime:
         if device is None:
             return {"raw": None, "remaining": None}
 
-        def value_for(key: str) -> Any:
-            value = self.values.get(f"{self.entry.entry_id}_{device.dev_eui}_{key}")
-            return value.value if value is not None else None
-
         return {
-            "raw": value_for("raw_json"),
-            "remaining": value_for("remaining_json"),
+            "raw": _cached_value_for(self, device.dev_eui, "raw_json"),
+            "remaining": self.remaining_payload_by_device.get(device.dev_eui)
+            or _cached_value_for(self, device.dev_eui, "remaining_json"),
         }
 
-    def _refresh_downlink_controls(self) -> None:
-        """Create control descriptors for every device's matching downlink profile."""
-        controls: dict[str, dict[str, Any]] = {}
-        profiles = merged_profiles(self.downlink_profiles)
-        for device in self.devices.values():
-            profile = profile_for_device(profiles, device.device_type)
-            base_profile = next(
-                (
-                    item
-                    for item in profiles
-                    if item.get("deviceType") == INTERNAL_BASE_PROFILE["deviceType"]
-                ),
-                INTERNAL_BASE_PROFILE,
+    def _refresh_downlink_controls(self, changed_dev_eui: str | None = None) -> None:
+        """Create only controls affected by a device or profile change."""
+        profiles_changed = self._downlink_profiles_source is not self.downlink_profiles
+        if profiles_changed:
+            self._downlink_profiles_source = self.downlink_profiles
+            self._merged_downlink_profiles = merged_profiles(self.downlink_profiles)
+        profiles = self._merged_downlink_profiles
+        device_contexts = {
+            device.dev_eui: (
+                device.dev_eui,
+                device.application_id,
+                device.application_name,
+                device.device_id,
+                device.device_name,
+                device.device_type,
+                device.network,
             )
-            parameters: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
-            base_parameter_names = {
-                str(parameter.get("name", ""))
-                for parameter in base_profile.get("downlinkParameter", [])
+            for device in self.devices.values()
+        }
+        previous_controls = self.downlink_controls
+        previous_contexts = self._downlink_device_contexts
+        if (
+            not profiles_changed
+            and changed_dev_eui is not None
+            and previous_contexts
+            and previous_contexts.get(changed_dev_eui)
+            == device_contexts.get(changed_dev_eui)
+        ):
+            return
+        if (
+            not profiles_changed
+            and changed_dev_eui is None
+            and previous_contexts == device_contexts
+        ):
+            return
+
+        if (
+            not profiles_changed
+            and changed_dev_eui is not None
+            and previous_contexts
+        ):
+            controls = {
+                key: control
+                for key, control in previous_controls.items()
+                if control["device"].dev_eui != changed_dev_eui
             }
-            for parameter in base_profile.get("downlinkParameter", []):
-                networks = parameter.get("networks")
-                if networks and device.network not in networks:
-                    continue
-                parameters[str(parameter.get("name", ""))] = (base_profile, parameter)
-            if profile is not None and profile.get("deviceType") != INTERNAL_BASE_PROFILE["deviceType"]:
-                for parameter in profile.get("downlinkParameter", []):
-                    networks = parameter.get("networks")
-                    if networks and device.network not in networks:
-                        continue
-                    parameters[str(parameter.get("name", ""))] = (profile, parameter)
-            for index, (parameter_profile, parameter) in enumerate(parameters.values()):
-                options = state_options(parameter)
-                platform = {"number": "number", "boolean": "switch", "button": "button", "ascii": "text", "string": "text", "json": "text"}.get(parameter.get("type"))
-                if parameter.get("type") == "number" and options:
-                    platform = "select"
-                if platform is None:
-                    continue
-                slug = re.sub(r"[^a-z0-9_]+", "_", str(parameter.get("name", "parameter")).casefold()).strip("_")
-                scope = "base_" if str(parameter.get("name", "")) in base_parameter_names else ""
-                key = f"{self.entry.entry_id}_{device.dev_eui}_downlink_{platform}_{scope}{slug or index}"
-                controls[key] = {"device": device, "profile": parameter_profile, "parameter": parameter, "platform": platform, "state_options": options}
+            device = self.devices.get(changed_dev_eui)
+            if device is not None:
+                controls.update(self._controls_for_device(device, profiles))
+        else:
+            controls = {
+                key: control
+                for device in self.devices.values()
+                for key, control in self._controls_for_device(device, profiles).items()
+            }
+        self._downlink_device_contexts = device_contexts
         previous_controls = self.downlink_controls
         self.downlink_controls = controls
-        if previous_controls != controls:
-            for key in previous_controls.keys() - controls.keys():
-                async_dispatcher_send(self.hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, self.entry.entry_id, key)
+        removed_keys = previous_controls.keys() - controls.keys()
+        added_keys = controls.keys() - previous_controls.keys()
+        changed_keys = {
+            key
+            for key in previous_controls.keys() & controls.keys()
+            if previous_controls[key] != controls[key]
+        }
+        for key in removed_keys:
+            async_dispatcher_send(
+                self.hass,
+                signal_for_entry(SIGNAL_REMOVE_DOWNLINK_CONTROL, self.entry.entry_id),
+                key,
+            )
+        if removed_keys:
             registry = er.async_get(self.hass)
             prefix = f"{self.entry.entry_id}_"
-            for entity in list(registry.entities.values()):
+            for entity in list(
+                er.async_entries_for_config_entry(registry, self.entry.entry_id)
+            ):
                 if (
                     entity.config_entry_id == self.entry.entry_id
                     and entity.unique_id.startswith(prefix)
@@ -1018,15 +1310,82 @@ class LoRaWANRuntime:
                     and entity.unique_id not in controls
                 ):
                     registry.async_remove(entity.entity_id)
-            async_dispatcher_send(self.hass, SIGNAL_UPDATE_DOWNLINK_CONTROLS)
-        for key in controls:
-            if key not in previous_controls:
-                async_dispatcher_send(
-                    self.hass,
-                    SIGNAL_ADD_DOWNLINK_CONTROL,
-                    self.entry.entry_id,
-                    key,
-                )
+        if changed_keys:
+            async_dispatcher_send(
+                self.hass,
+                signal_for_entry(
+                    SIGNAL_UPDATE_DOWNLINK_CONTROLS, self.entry.entry_id
+                ),
+            )
+        for key in added_keys:
+            async_dispatcher_send(
+                self.hass,
+                signal_for_entry(SIGNAL_ADD_DOWNLINK_CONTROL, self.entry.entry_id),
+                key,
+            )
+
+    def _controls_for_device(
+        self, device: LoRaWANDevice, profiles: list[dict[str, Any]]
+    ) -> dict[str, dict[str, Any]]:
+        """Build downlink controls for one device only."""
+        profile = profile_for_device(profiles, device.device_type)
+        base_profile = next(
+            (
+                item
+                for item in profiles
+                if item.get("deviceType") == INTERNAL_BASE_PROFILE["deviceType"]
+            ),
+            INTERNAL_BASE_PROFILE,
+        )
+        parameters: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        base_parameter_names = {
+            str(parameter.get("name", ""))
+            for parameter in base_profile.get("downlinkParameter", [])
+        }
+        for parameter in base_profile.get("downlinkParameter", []):
+            networks = parameter.get("networks")
+            if networks and device.network not in networks:
+                continue
+            parameters[str(parameter.get("name", ""))] = (base_profile, parameter)
+        if profile is not None and profile.get("deviceType") != INTERNAL_BASE_PROFILE["deviceType"]:
+            for parameter in profile.get("downlinkParameter", []):
+                networks = parameter.get("networks")
+                if networks and device.network not in networks:
+                    continue
+                parameters[str(parameter.get("name", ""))] = (profile, parameter)
+        controls = {}
+        for index, (parameter_profile, parameter) in enumerate(parameters.values()):
+            options = state_options(parameter)
+            platform = {
+                "number": "number",
+                "boolean": "switch",
+                "button": "button",
+                "ascii": "text",
+                "string": "text",
+                "json": "text",
+            }.get(parameter.get("type"))
+            if parameter.get("type") == "number" and options:
+                platform = "select"
+            if platform is None:
+                continue
+            slug = re.sub(
+                r"[^a-z0-9_]+",
+                "_",
+                str(parameter.get("name", "parameter")).casefold(),
+            ).strip("_")
+            scope = "base_" if str(parameter.get("name", "")) in base_parameter_names else ""
+            key = (
+                f"{self.entry.entry_id}_{device.dev_eui}_downlink_{platform}_"
+                f"{scope}{slug or index}"
+            )
+            controls[key] = {
+                "device": device,
+                "profile": parameter_profile,
+                "parameter": parameter,
+                "platform": platform,
+                "state_options": options,
+            }
+        return controls
 
     def downlink_controls_for_platform(self, platform: str) -> list[str]:
         """Return current control keys for one Home Assistant entity platform."""
@@ -1043,7 +1402,7 @@ class LoRaWANRuntime:
         if device is None:
             raise ValueError("Unbekanntes LoRaWAN-Gerät")
         device.device_type = device_type.strip() or None
-        self._refresh_downlink_controls()
+        self._refresh_downlink_controls(device.dev_eui)
         self._schedule_cache_save()
 
     def send_downlink_control(self, entity_key: str, value: Any) -> None:
@@ -1124,6 +1483,13 @@ class LoRaWANRuntime:
             for dev_eui, records in (data.get("uplinks_by_device") or {}).items()
             if isinstance(records, list)
         }
+        self.remaining_payload_by_device = {
+            dev_eui: payload
+            for dev_eui, payload in (
+                data.get("remaining_payload_by_device") or {}
+            ).items()
+            if isinstance(payload, dict)
+        }
         cached_value_devices = data.get("value_devices") or {}
         self.values = {}
         for entity_key, value_data in (data.get("values") or {}).items():
@@ -1150,36 +1516,42 @@ class LoRaWANRuntime:
 
     async def async_save_cache(self) -> None:
         """Persist the latest devices and values for restart recovery."""
+        started = perf_counter() if self._performance_enabled else None
+        # Snapshot while the event loop owns the runtime; Store serializes this
+        # independent copy in its executor.
+        snapshot = {
+            "devices": {
+                dev_eui: _device_to_json(device)
+                for dev_eui, device in self.devices.items()
+            },
+            "values": {
+                entity_key: _value_to_json(value)
+                for entity_key, value in self.values.items()
+            },
+            "value_devices": {
+                entity_key: device.dev_eui
+                for entity_key, device in self.value_devices.items()
+            },
+            "entity_platforms": dict(self.entity_platforms),
+            "last_seen_by_device": dict(self.last_seen_by_device),
+            "uplinks_by_device": deepcopy(self.uplinks_by_device),
+            "remaining_payload_by_device": deepcopy(self.remaining_payload_by_device),
+            "last_message_at": self.last_message_at,
+            "last_topic": self.last_topic,
+            "recent_messages": deepcopy(list(self.recent_messages)),
+            "last_downlink_by_device": deepcopy(self.last_downlink_by_device),
+            "next_downlink_by_device": deepcopy(self.next_downlink_by_device),
+            "offline_since_by_device": dict(self.offline_since_by_device),
+            "protocol_events": deepcopy(list(self.protocol_events)),
+        }
         await self._store.async_save(
-            {
-                "devices": {
-                    dev_eui: _device_to_json(device)
-                    for dev_eui, device in self.devices.items()
-                },
-                "values": {
-                    entity_key: _value_to_json(value)
-                    for entity_key, value in self.values.items()
-                },
-                "value_devices": {
-                    entity_key: device.dev_eui
-                    for entity_key, device in self.value_devices.items()
-                },
-                "entity_platforms": dict(self.entity_platforms),
-                "last_seen_by_device": dict(self.last_seen_by_device),
-                "uplinks_by_device": self.uplinks_by_device,
-                "last_message_at": self.last_message_at,
-                "last_topic": self.last_topic,
-                "recent_messages": list(self.recent_messages),
-                "last_downlink_by_device": self.last_downlink_by_device,
-                "next_downlink_by_device": self.next_downlink_by_device,
-                "offline_since_by_device": self.offline_since_by_device,
-                "protocol_events": list(self.protocol_events),
-            }
+            snapshot
         )
+        self._record_performance("cache_save", started)
 
     def status(self) -> dict[str, Any]:
         """Return MQTT and LoRaWAN receive status for the frontend panel."""
-        return {
+        status = {
             "configured": bool(self.host),
             "connected": self.connected,
             "host": self.host,
@@ -1206,6 +1578,61 @@ class LoRaWANRuntime:
             "recent_messages": list(self.recent_messages),
             "protocol_events": list(self.protocol_events),
         }
+        if self._performance_enabled:
+            pending_tasks = self._pending_work_count()
+            self._performance["max_pending_tasks"] = max(
+                self._performance["max_pending_tasks"], pending_tasks
+            )
+            status["performance"] = {
+                **self._performance,
+                "cache_save_pending": self._cache_save_pending,
+                "cache_save_running": self._cache_save_task is not None,
+                "pending_tasks": pending_tasks,
+            }
+        return status
+
+    def _pending_work_count(self) -> int:
+        """Count integration-owned scheduled or running work items."""
+        return sum(
+            item is not None
+            for item in (
+                self._cache_save_handle,
+                self._cache_save_task,
+                self._entity_update_handle,
+                self._stop_task,
+            )
+        )
+
+    def _record_performance(self, operation: str, started: float | None) -> None:
+        """Log optional timing data without measuring normal operation."""
+        if started is None:
+            return
+        elapsed_ms = round((perf_counter() - started) * 1000, 3)
+        if operation == "message":
+            self._performance["last_message_ms"] = elapsed_ms
+        elif operation == "entity_update":
+            self._performance["entity_updates"] += 1
+            self._performance["last_entity_update_ms"] = elapsed_ms
+            previous_max = self._performance["max_entity_update_ms"]
+            self._performance["max_entity_update_ms"] = (
+                elapsed_ms
+                if previous_max is None
+                else max(previous_max, elapsed_ms)
+            )
+        elif operation == "cache_save":
+            self._performance["last_cache_save_ms"] = elapsed_ms
+            self._performance["cache_saves"] += 1
+        _LOGGER.debug(
+            "LoRaWAN performance %s: %.3f ms (entry=%s, values=%d, devices=%d, "
+            "cache_pending=%s, cache_running=%s)",
+            operation,
+            elapsed_ms,
+            self.entry.entry_id,
+            len(self.values),
+            len(self.devices),
+            self._cache_save_pending,
+            self._cache_save_task is not None,
+        )
 
     def _call_soon_threadsafe(self, callback: Callable[..., Any], *args: Any) -> None:
         """Schedule a paho callback without failing during HA shutdown."""
@@ -1227,12 +1654,22 @@ def add_runtime_listener(
     """Register a dispatcher listener for this config entry."""
     from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-    @callback
-    def _handle_add(received_entry_id: str, entity_key: str) -> None:
-        if received_entry_id == entry_id:
+    if signal == SIGNAL_DEVICE_ADDED:
+        @callback
+        def _handle_device_add(entity_key: str) -> None:
             add_entity(entity_key)
 
-    return async_dispatcher_connect(hass, signal, _handle_add)
+        return async_dispatcher_connect(
+            hass, signal_for_entry(signal, entry_id), _handle_device_add
+        )
+
+    @callback
+    def _handle_add(entity_key: str) -> None:
+        add_entity(entity_key)
+
+    return async_dispatcher_connect(
+        hass, signal_for_entry(signal, entry_id), _handle_add
+    )
 
 
 def _stop_mqtt_client(client: mqtt_client.Client) -> None:
@@ -1343,9 +1780,9 @@ def _value_to_json(value: LoRaWANValue) -> dict[str, Any]:
     return {
         "key": value.key,
         "name": value.name,
-        "value": value.value,
+        "value": deepcopy(value.value),
         "raw_key": value.raw_key,
-        "attributes": value.attributes,
+        "attributes": deepcopy(value.attributes),
     }
 
 
@@ -1368,3 +1805,31 @@ def _is_diagnostic_value(value: LoRaWANValue) -> bool:
 def _clean_dev_eui(value: str) -> str:
     """Normalize a DevEUI for config lookups."""
     return str(value or "").replace(":", "").replace("-", "").upper()
+
+
+def _payload_dev_eui(topic: str, payload: dict[str, Any]) -> str | None:
+    """Extract a DevEUI before normalization so diagnostics can be skipped."""
+    if topic.startswith("v3/") or "end_device_ids" in payload:
+        ids = payload.get("end_device_ids") or {}
+        value = ids.get("dev_eui") or ids.get("device_id")
+    elif topic.startswith("application/") or "deviceInfo" in payload:
+        info = payload.get("deviceInfo") or {}
+        value = info.get("devEui") or _topic_device_part(topic)
+    else:
+        return None
+    return _clean_dev_eui(value) if value else None
+
+
+def _topic_device_part(topic: str) -> str | None:
+    """Return the device segment from a ChirpStack topic."""
+    parts = topic.split("/")
+    try:
+        return parts[parts.index("device") + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def _cached_value_for(runtime: LoRaWANRuntime, dev_eui: str, key: str) -> Any:
+    """Read a legacy diagnostic value from the value cache."""
+    value = runtime.values.get(f"{runtime.entry.entry_id}_{dev_eui}_{key}")
+    return value.value if value is not None else None

@@ -18,6 +18,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 
+from .composite import setup_dynamic_composed_entities
 from .const import CONF_DEVICE_COVER_ENTITIES, DOMAIN, device_identifier
 from .runtime import LoRaWANRuntime
 
@@ -29,20 +30,15 @@ async def async_setup_entry(
 ) -> None:
     """Set up manually composed cover entities."""
     runtime: LoRaWANRuntime = hass.data[DOMAIN][entry.entry_id]
-    config = dict(entry.data)
-    config.update(entry.options)
-    entities = []
-    for configured_dev_eui, definitions in (
-        config.get(CONF_DEVICE_COVER_ENTITIES) or {}
-    ).items():
-        dev_eui = str(configured_dev_eui).replace(":", "").replace("-", "").upper()
-        if isinstance(definitions, list):
-            entities.extend(
-                LoRaWANCover(runtime, dev_eui, definition)
-                for definition in definitions
-                if isinstance(definition, dict) and definition.get("id")
-            )
-    async_add_entities(entities)
+    setup_dynamic_composed_entities(
+        hass,
+        entry,
+        runtime,
+        async_add_entities,
+        CONF_DEVICE_COVER_ENTITIES,
+        "cover",
+        LoRaWANCover,
+    )
 
 
 class LoRaWANCover(CoverEntity):

@@ -41,3 +41,4 @@ class LoRaWANMessage:
     raw: list[LoRaWANValue]
     remaining: list[LoRaWANValue]
     attributes: dict[str, Any] = field(default_factory=dict)
+    remaining_payload: dict[str, Any] | None = None

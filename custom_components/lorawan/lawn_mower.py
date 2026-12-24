@@ -13,7 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .composite import LoRaWANCompositeEntity, configured_entities
+from .composite import LoRaWANCompositeEntity, setup_dynamic_composed_entities
 from .const import CONF_DEVICE_LAWN_MOWER_ENTITIES, DOMAIN
 
 
@@ -21,12 +21,14 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     runtime = hass.data[DOMAIN][entry.entry_id]
-    config = dict(entry.data)
-    config.update(entry.options)
-    async_add_entities(
-        configured_entities(
-            runtime, config, CONF_DEVICE_LAWN_MOWER_ENTITIES, LoRaWANLawnMower
-        )
+    setup_dynamic_composed_entities(
+        hass,
+        entry,
+        runtime,
+        async_add_entities,
+        CONF_DEVICE_LAWN_MOWER_ENTITIES,
+        "lawn_mower",
+        LoRaWANLawnMower,
     )
 
 

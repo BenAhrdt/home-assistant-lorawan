@@ -9,6 +9,8 @@ entities from decoded payload values.
 
 ## Current Version
 
+Version **0.1.64** (2026-12-24).
+
 - Config flow in Home Assistant UI.
 - Uses the existing Home Assistant MQTT integration.
 - Supports decoded uplinks from:
@@ -175,8 +177,32 @@ environment installed:
 python -m unittest tests.test_ha_compatibility -v
 ```
 
-The CI workflow runs these tests against Home Assistant 2026.12.1 and the
-available 2026.12 beta build.
+The CI workflow runs these tests against Home Assistant Core 2026.12.3.
+
+### Performance diagnostics
+
+Device-tile selections are stored separately from runtime configuration. Saving
+an unchanged device dialog, changing tile values, changing the offline window,
+or toggling raw/remaining diagnostics therefore does not reload the MQTT
+runtime. Composed entities and downlink controls are reconciled in place; MQTT
+connection changes remain reload-required.
+Raw and remaining payloads are flattened and copied only while the corresponding
+diagnostic is enabled; previously cached diagnostic values remain available.
+
+Cache writes are debounced and use a consistent snapshot. For temporary
+diagnostics, enable debug logging before starting the integration:
+
+```yaml
+logger:
+  default: warning
+  logs:
+    custom_components.lorawan.runtime: debug
+```
+
+The LoRaWAN status response then includes optional timing and queue counters for
+message processing, state-update signals, cache saves, and pending cache work.
+Debug mode is disabled by default and adds no timing measurements in normal
+operation.
 
 ## MQTT Topic Defaults
 

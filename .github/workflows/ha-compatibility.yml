@@ -18,11 +18,8 @@ jobs:
       matrix:
         include:
           - channel: stable
-            version: 2026.12.1
-            package: homeassistant==2026.12.1
-          - channel: beta
-            version: 2026.12.0b7
-            package: homeassistant==2026.12.0b7
+            version: 2026.12.3
+            package: homeassistant==2026.12.3
 
     steps:
       - name: Check out repository

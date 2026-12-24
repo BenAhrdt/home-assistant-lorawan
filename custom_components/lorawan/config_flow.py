@@ -152,33 +152,42 @@ class LoRaWANOptionsFlow(config_entries.OptionsFlow):
                 errors[CONF_NAME] = "name_exists"
             elif await _async_test_mqtt_connection(user_input):
                 user_input[CONF_NAME] = name
-                data = {
-                    CONF_NAME: user_input[CONF_NAME],
-                    CONF_HOST: user_input[CONF_HOST],
-                    CONF_PORT: user_input[CONF_PORT],
-                    CONF_SSL: user_input[CONF_SSL],
-                    CONF_CONNECTION_COLOR: user_input[CONF_CONNECTION_COLOR],
-                    CONF_USERNAME: user_input.get(CONF_USERNAME, ""),
-                    CONF_PASSWORD: user_input.get(CONF_PASSWORD, ""),
-                    CONF_CREATE_RAW_SENSORS: user_input[CONF_CREATE_RAW_SENSORS],
-                    CONF_CREATE_REMAINING_SENSORS: user_input[
-                        CONF_CREATE_REMAINING_SENSORS
-                    ],
-                    CONF_OFFLINE_AFTER_HOURS: user_input[CONF_OFFLINE_AFTER_HOURS],
-                    CONF_DEVICE_OFFLINE_AFTER_HOURS: current.get(
-                        CONF_DEVICE_OFFLINE_AFTER_HOURS,
-                        {},
-                    ),
-                    CONF_DEVICE_CREATE_RAW_SENSORS: current.get(
-                        CONF_DEVICE_CREATE_RAW_SENSORS,
-                        {},
-                    ),
-                    CONF_DEVICE_CREATE_REMAINING_SENSORS: current.get(
-                        CONF_DEVICE_CREATE_REMAINING_SENSORS,
-                        {},
-                    ),
-                    CONF_DOWNLINK_PROFILES: current.get(CONF_DOWNLINK_PROFILES, []),
-                }
+                # Keep every existing LoRaWAN setting, including composed
+                # entities and legacy tile data.  Options must never silently
+                # erase a device configuration.
+                data = deepcopy(current)
+                data.update(
+                    {
+                        CONF_NAME: user_input[CONF_NAME],
+                        CONF_HOST: user_input[CONF_HOST],
+                        CONF_PORT: user_input[CONF_PORT],
+                        CONF_SSL: user_input[CONF_SSL],
+                        CONF_CONNECTION_COLOR: user_input[CONF_CONNECTION_COLOR],
+                        CONF_USERNAME: user_input.get(CONF_USERNAME, ""),
+                        CONF_PASSWORD: user_input.get(CONF_PASSWORD, ""),
+                        CONF_CREATE_RAW_SENSORS: user_input[
+                            CONF_CREATE_RAW_SENSORS
+                        ],
+                        CONF_CREATE_REMAINING_SENSORS: user_input[
+                            CONF_CREATE_REMAINING_SENSORS
+                        ],
+                        CONF_OFFLINE_AFTER_HOURS: user_input[
+                            CONF_OFFLINE_AFTER_HOURS
+                        ],
+                        CONF_DEVICE_OFFLINE_AFTER_HOURS: current.get(
+                            CONF_DEVICE_OFFLINE_AFTER_HOURS, {}
+                        ),
+                        CONF_DEVICE_CREATE_RAW_SENSORS: current.get(
+                            CONF_DEVICE_CREATE_RAW_SENSORS, {}
+                        ),
+                        CONF_DEVICE_CREATE_REMAINING_SENSORS: current.get(
+                            CONF_DEVICE_CREATE_REMAINING_SENSORS, {}
+                        ),
+                        CONF_DOWNLINK_PROFILES: current.get(
+                            CONF_DOWNLINK_PROFILES, []
+                        ),
+                    }
+                )
                 self.hass.config_entries.async_update_entry(
                     self._config_entry,
                     title=_entry_title(

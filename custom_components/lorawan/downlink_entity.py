@@ -9,7 +9,7 @@ from homeassistant.core import callback
 
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from .const import DOMAIN, SIGNAL_UPDATE_DOWNLINK_CONTROLS, device_identifier
+from .const import DOMAIN, SIGNAL_UPDATE_DOWNLINK_CONTROLS, device_identifier, signal_for_entry
 from .control_references import control_key
 from .runtime import LoRaWANRuntime
 
@@ -69,7 +69,9 @@ class LoRaWANDownlinkEntity(Entity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                SIGNAL_UPDATE_DOWNLINK_CONTROLS,
+                signal_for_entry(
+                    SIGNAL_UPDATE_DOWNLINK_CONTROLS, self.runtime.entry.entry_id
+                ),
                 self._async_update_control,
             )
         )

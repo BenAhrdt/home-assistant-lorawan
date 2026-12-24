@@ -1,4 +1,5 @@
 """Home Assistant lifecycle and event bridge for integration-calculated triggers."""
+from copy import deepcopy
 from datetime import UTC, datetime
 
 from homeassistant.core import callback
@@ -28,7 +29,12 @@ class UplinkScheduler:
         self.plans = {}
         self.last_fired = {}
         self.timers = {}
-        self.store = Store(self.hass, 1, f"lorawan_uplink_schedule_{runtime.entry.entry_id}")
+        self.store = Store(
+            self.hass,
+            1,
+            f"lorawan_uplink_schedule_{runtime.entry.entry_id}",
+            serialize_in_event_loop=False,
+        )
 
     async def async_load(self):
         data = await self.store.async_load() or {}
@@ -53,7 +59,7 @@ class UplinkScheduler:
         self.cancel(dev_eui)
         self.states.pop(dev_eui, None)
         self.plans.pop(dev_eui, None)
-        await self.store.async_save({"settings": self.settings})
+        await self.store.async_save({"settings": deepcopy(self.settings)})
         self.notify(dev_eui)
 
     def cancel(self, dev_eui):

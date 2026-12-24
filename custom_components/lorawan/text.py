@@ -13,6 +13,7 @@ from .const import (
     SIGNAL_DEVICE_ADDED,
     SIGNAL_REMOVE_DOWNLINK_CONTROL,
     SIGNAL_UPDATE_DOWNLINK_CONTROLS,
+    signal_for_entry,
     device_identifier,
 )
 from .downlink_entity import LoRaWANDownlinkEntity
@@ -96,7 +97,9 @@ class LoRaWANDeviceTypeText(TextEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                SIGNAL_UPDATE_DOWNLINK_CONTROLS,
+                signal_for_entry(
+                    SIGNAL_UPDATE_DOWNLINK_CONTROLS, self.runtime.entry.entry_id
+                ),
                 self._async_update_device_type,
             )
         )

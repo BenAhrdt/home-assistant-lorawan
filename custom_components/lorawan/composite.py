@@ -8,8 +8,14 @@ from homeassistant.const import STATE_ON
 from homeassistant.core import Event, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from .const import DOMAIN, device_identifier
+from .const import (
+    DOMAIN,
+    SIGNAL_UPDATE_COMPOSITE_ENTITIES,
+    device_identifier,
+    signal_for_entry,
+)
 
 
 class LoRaWANCompositeEntity:
@@ -126,3 +132,114 @@ def configured_entities(runtime, config: dict[str, Any], config_key: str, cls):
                 if isinstance(definition, dict) and definition.get("id")
             )
     return entities
+
+
+def setup_dynamic_composed_entities(
+    hass,
+    entry,
+    runtime,
+    async_add_entities,
+    config_key: str,
+    domain: str,
+    cls,
+) -> None:
+    """Set up and reconcile one composed-entity platform without a reload."""
+    config = dict(entry.data)
+    config.update(entry.options)
+    entities: dict[str, Any] = {}
+    desired = _configured_entity_map(config.get(config_key) or {})
+    reconcile_task = None
+
+    def create(key: str, item: tuple[str, dict[str, Any]]):
+        dev_eui, definition = item
+        return cls(runtime, dev_eui, definition)
+
+    def add_initial() -> None:
+        initial = []
+        for key, item in desired.items():
+            entity = create(key, item)
+            entities[key] = entity
+            initial.append(entity)
+        if initial:
+            async_add_entities(initial)
+
+    add_initial()
+
+    async def reconcile() -> None:
+        nonlocal reconcile_task
+        try:
+            while True:
+                current_desired = dict(desired)
+                removals = [
+                    key
+                    for key, entity in entities.items()
+                    if key not in current_desired
+                    or _entity_definition(entity) != current_desired[key][1]
+                    or getattr(entity, "dev_eui", None) != current_desired[key][0]
+                ]
+                changed_keys = set(removals)
+                for key in removals:
+                    entity = entities.pop(key)
+                    await entity.async_remove()
+                    if key not in current_desired:
+                        from homeassistant.helpers import entity_registry as er
+
+                        registry = er.async_get(hass)
+                        registry_entry = registry.async_get(entity.entity_id)
+                        if registry_entry is not None:
+                            registry.async_remove(entity.entity_id)
+
+                additions = []
+                for key, item in current_desired.items():
+                    if key in changed_keys or key not in entities:
+                        entity = create(key, item)
+                        entities[key] = entity
+                        additions.append(entity)
+                if additions:
+                    async_add_entities(additions)
+                if current_desired == desired:
+                    return
+        finally:
+            reconcile_task = None
+
+    @callback
+    def updated(received_domain: str, definitions: dict[str, Any]) -> None:
+        nonlocal reconcile_task
+        if received_domain != domain:
+            return
+        desired.clear()
+        desired.update(_configured_entity_map(definitions))
+        if reconcile_task is None:
+            reconcile_task = hass.async_create_task(reconcile())
+
+    @callback
+    def cancel_reconcile_task() -> None:
+        if reconcile_task is not None and not reconcile_task.done():
+            reconcile_task.cancel()
+
+    entry.async_on_unload(cancel_reconcile_task)
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass,
+            signal_for_entry(SIGNAL_UPDATE_COMPOSITE_ENTITIES, entry.entry_id),
+            updated,
+        )
+    )
+
+
+def _configured_entity_map(config: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Return normalized composed definitions keyed by their stable ID."""
+    result = {}
+    for configured_dev_eui, definitions in config.items():
+        dev_eui = str(configured_dev_eui).replace(":", "").replace("-", "").upper()
+        if not isinstance(definitions, list):
+            continue
+        for definition in definitions:
+            if isinstance(definition, dict) and definition.get("id"):
+                result[f"{dev_eui}_{definition['id']}"] = (dev_eui, dict(definition))
+    return result
+
+
+def _entity_definition(entity) -> dict[str, Any]:
+    """Return the definition used to create a composed entity."""
+    return dict(getattr(entity, "definition", {}))
