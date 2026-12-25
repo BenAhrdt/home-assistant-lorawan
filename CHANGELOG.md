@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.66 - 2026-12-25
+
+- Neue Downlink-Parameter werden im Profil-Editor sofort geöffnet und der
+  Namenseingabe zugewiesen. Ungespeicherte Eingaben bleiben beim Wechseln von
+  Parametertypen, Sichtbarkeitsoptionen oder beim Hinzufügen weiterer
+  Parameter erhalten.
+
 ## 0.1.65 - 2026-12-25
 
 - Der Blueprint zur Downlink-Rückmeldung verwendet keine unbeschränkte

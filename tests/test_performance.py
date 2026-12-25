@@ -151,6 +151,13 @@ class SourcePerformanceContractTests(unittest.TestCase):
         self.assertIn("attempt < 8", source)
         self.assertNotIn("attempt < 40", source)
 
+    def test_profile_parameter_addition_opens_and_preserves_draft(self):
+        source = (INTEGRATION / "frontend" / "panel.js").read_text(encoding="utf-8")
+        self.assertIn("this._syncProfileEditorForm();", source)
+        self.assertIn("this._openParameterEditorIndex = index;", source)
+        self.assertIn('input[name="p${index}name"]', source)
+        self.assertIn("_syncProfileEditorForm()", source)
+
 
 try:
     from homeassistant.core import HomeAssistant  # noqa: F401

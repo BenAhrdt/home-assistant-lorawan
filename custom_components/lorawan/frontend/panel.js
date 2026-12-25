@@ -1299,15 +1299,24 @@ class LoRaWANPanel extends HTMLElement {
     this.shadowRoot.querySelector("form[data-profile-editor]")?.addEventListener("submit", (event) => this._saveProfile(event));
     this.shadowRoot.querySelector("button[data-profile-cancel]")?.addEventListener("click", () => { this._profileEditor = null; this._profileEditorOriginalType = null; this._openParameterEditorIndex = null; this._render(); });
     this.shadowRoot.querySelector("button[data-parameter-add]")?.addEventListener("click", () => {
-      this._profileEditor.downlinkParameter.push({ name: this._t("newParameter"), type: "number", port: this._profileEditor.port || 1, lengthInByte: 1, multiplyfaktor: 1 }); this._render();
+      if (!this._profileEditor || !Array.isArray(this._profileEditor.downlinkParameter)) return;
+      this._syncProfileEditorForm();
+      const index = this._profileEditor.downlinkParameter.length;
+      this._profileEditor.downlinkParameter.push({ name: this._t("newParameter"), type: "number", port: this._profileEditor.port || 1, lengthInByte: 1, multiplyfaktor: 1 });
+      this._openParameterEditorIndex = index;
+      this._render();
+      this.shadowRoot.querySelector(`input[name="p${index}name"]`)?.focus();
+      this.shadowRoot.querySelector(`input[name="p${index}name"]`)?.select();
     });
     this.shadowRoot.querySelector("select[data-profile-send-with-uplink]")?.addEventListener("change", (event) => {
+      this._syncProfileEditorForm();
       this._profileEditor.sendWithUplink = event.target.value;
       this._render();
     });
     this.shadowRoot.querySelectorAll("select[data-parameter-type]").forEach((select) => select.addEventListener("change", (event) => {
       const index = Number(event.target.getAttribute("data-parameter-type"));
       if (this._profileEditor?.downlinkParameter[index]) {
+        this._syncProfileEditorForm();
         this._profileEditor.downlinkParameter[index].type = event.target.value;
         this._openParameterEditorIndex = index;
         this._render();
@@ -1317,6 +1326,7 @@ class LoRaWANPanel extends HTMLElement {
       const [index, field] = event.target.getAttribute("data-parameter-visibility").split(":");
       const parameter = this._profileEditor?.downlinkParameter[Number(index)];
       if (parameter) {
+        this._syncProfileEditorForm();
         parameter[field] = event.target.checked;
         this._openParameterEditorIndex = Number(index);
         this._render();
@@ -1566,6 +1576,51 @@ class LoRaWANPanel extends HTMLElement {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 
+  _syncProfileEditorForm() {
+    const form = this.shadowRoot.querySelector("form[data-profile-editor]");
+    const editor = this._profileEditor;
+    if (!form || !editor || !Array.isArray(editor.downlinkParameter)) return;
+    const control = (name) => form.elements.namedItem(name);
+    const text = (name, fallback) => {
+      const field = control(name);
+      return field ? field.value : fallback;
+    };
+    const checked = (name, fallback) => {
+      const field = control(name);
+      return field ? Boolean(field.checked) : fallback;
+    };
+
+    editor.deviceType = text("deviceType", editor.deviceType || "");
+    const sendWithUplink = control("sendWithUplink");
+    if (sendWithUplink) editor.sendWithUplink = sendWithUplink.value;
+    const profileFields = ["port", "priority"];
+    profileFields.forEach((field) => {
+      const input = control(field);
+      if (input) editor[field] = input.value;
+    });
+    const confirmed = control("confirmed");
+    if (confirmed) editor.confirmed = Boolean(confirmed.checked);
+
+    const textFields = [
+      "name", "port", "priority", "front", "end", "lengthInByte", "on", "off",
+      "onClick", "multiplyfaktor", "decimalPlaces", "unit", "limitMinValue",
+      "limitMaxValue", "statesValue", "crc",
+    ];
+    const checkboxFields = ["confirmed", "swap", "limitMin", "limitMax", "withStates"];
+    editor.downlinkParameter.forEach((parameter, index) => {
+      textFields.forEach((field) => {
+        const input = control(`p${index}${field}`);
+        if (input) parameter[field] = input.value;
+      });
+      checkboxFields.forEach((field) => {
+        const input = control(`p${index}${field}`);
+        if (input) parameter[field] = Boolean(input.checked);
+      });
+      const type = control(`p${index}type`);
+      if (type) parameter.type = type.value;
+    });
+  }
+
   _validateImportedProfile(profile) {
     if (!profile || typeof profile !== "object" || Array.isArray(profile)) throw new Error("JSON enthält kein Profilobjekt");
     if (typeof profile.deviceType !== "string" || !profile.deviceType.trim()) throw new Error("deviceType fehlt");
@@ -1700,16 +1755,21 @@ class LoRaWANPanel extends HTMLElement {
   _duplicateParameter(index) {
     const parameters = this._profileEditor?.downlinkParameter;
     if (!Array.isArray(parameters) || !parameters[index]) return;
+    this._syncProfileEditorForm();
     const copy = JSON.parse(JSON.stringify(parameters[index]));
     copy.name = this._copyName(parameters.map((item) => item.name), copy.name);
     parameters.splice(index + 1, 0, copy);
+    this._openParameterEditorIndex = index + 1;
     this._render();
   }
 
   _deleteParameter(index) {
     const parameters = this._profileEditor?.downlinkParameter;
     if (!Array.isArray(parameters) || !parameters[index]) return;
+    this._syncProfileEditorForm();
     parameters.splice(index, 1);
+    if (this._openParameterEditorIndex === index) this._openParameterEditorIndex = null;
+    else if (this._openParameterEditorIndex > index) this._openParameterEditorIndex -= 1;
     this._render();
   }
 
