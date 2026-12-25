@@ -9,7 +9,9 @@ blueprint:
     Der Blueprint benötigt keinen Uplink-Zeittrigger. Die Integration meldet
     jede Aktualisierung der Rückmelde-Entität auch dann, wenn der Sensorwert
     unverändert bleibt. Downlink und Rückmelde-Entität einer Regel müssen zum
-    selben LoRaWAN-Gerät gehören.
+    selben LoRaWAN-Gerät gehören. Jeder Überwachungslauf hat eine konfigurierbare
+    Laufzeit- und Ereignisgrenze; fehlende Rückmeldungen beenden ihn spätestens
+    nach diesen Grenzen.
   domain: automation
   source_url: https://raw.githubusercontent.com/BenAhrdt/home-assistant-lorawan/main/blueprints/automation/lorawan/downlink_feedback_retry_entities_v3.yaml
   homeassistant:
@@ -149,18 +151,45 @@ blueprint:
                   step: 1
                   unit_of_measurement: Versuche
                   mode: box
+    max_monitoring_hours:
+      name: Maximale Überwachungsdauer
+      description: >-
+        Nach dieser Zeit endet der Überwachungslauf. Eine neue Überwachung
+        muss bewusst durch einen Neustart oder manuelles Ausführen gestartet
+        werden.
+      default: 24
+      selector:
+        number:
+          min: 1
+          max: 168
+          step: 1
+          unit_of_measurement: Stunden
+          mode: box
+    max_monitoring_events:
+      name: Maximale Rückmeldungsereignisse
+      description: >-
+        Harte Obergrenze für LoRaWAN-Entitätsereignisse bzw. Wartezyklen in
+        einem Überwachungslauf. Sie schützt auch bei sehr vielen schnellen Events.
+      default: 1000
+      selector:
+        number:
+          min: 1
+          max: 4000
+          step: 1
+          unit_of_measurement: Ereignisse
+          mode: box
 
 mode: single
 max_exceeded: silent
 
 variables:
   rules: !input rules
+  max_monitoring_hours: !input max_monitoring_hours
+  max_monitoring_events: !input max_monitoring_events
 
 triggers:
   - trigger: homeassistant
     event: start
-  - trigger: time_pattern
-    minutes: "/1"
 
 actions:
   - alias: Ohne Rückmelderegeln nichts überwachen
@@ -171,6 +200,7 @@ actions:
       - stop: "Es ist keine Rückmelderegel konfiguriert."
 
   - variables:
+      monitor_started_at: "{{ as_timestamp(now()) }}"
       rule_states: >-
         {% set ns = namespace(items=[]) %}
         {% for rule in rules %}
@@ -178,171 +208,186 @@ actions:
         {% endfor %}
         {{ ns.items }}
 
-  - alias: Alle Rückmelde-Entitäten dauerhaft überwachen
+  - alias: Alle Rückmelde-Entitäten begrenzt überwachen
     repeat:
       while:
         - condition: template
-          value_template: "{{ true }}"
+          value_template: >-
+            {{ repeat.index <= (max_monitoring_events | int(1000))
+               and (as_timestamp(now()) - (monitor_started_at | float(0)))
+                   < ((max_monitoring_hours | float(24)) * 3600) }}
       sequence:
         - wait_for_trigger:
             - trigger: event
               event_type: lorawan_entities_updated
           timeout:
-            days: 7
-          continue_on_timeout: false
+            minutes: 1
+          continue_on_timeout: true
 
-        - variables:
-            evaluation: >-
-              {% set ns = namespace(states=[], actions=[]) %}
-              {% set event_entities = wait.trigger.event.data.get('entity_ids', []) %}
-              {% for rule in rules %}
-                {% set current = rule_states[loop.index0] %}
-                {% set uplink_entity = rule.get('uplink_entity', '') | string %}
-                {% if not rule.get('enabled', true) %}
-                  {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
-                {% elif uplink_entity not in event_entities %}
-                  {% set ns.states = ns.states + [current] %}
-                {% else %}
-                  {% set downlink_entity = rule.get('downlink_entity', '') | string %}
-                  {% set downlink_device = device_id(downlink_entity) or '' %}
-                  {% set uplink_device = device_id(uplink_entity) or '' %}
-                  {% set valid_scope = downlink_entity and uplink_entity and downlink_device and uplink_device == downlink_device and has_value(downlink_entity) %}
-                  {% set actual = states(downlink_entity) | string %}
-                  {% set expected = rule.get('downlink_filter_value', '') | string %}
-                  {% set filter_operator = rule.get('downlink_filter_operator', 'all') | string %}
-                  {% set filter_matches = false %}
-                  {% if valid_scope and filter_operator == 'all' %}
-                    {% set filter_matches = true %}
-                  {% elif valid_scope and actual not in ['unknown', 'unavailable', 'none', ''] %}
-                    {% if filter_operator in ['equal', 'not_equal'] and is_number(actual) and is_number(expected) %}
-                      {% set filter_matches = (actual | float == expected | float) if filter_operator == 'equal' else (actual | float != expected | float) %}
-                    {% elif filter_operator == 'equal' %}
-                      {% set filter_matches = actual == expected %}
-                    {% elif filter_operator == 'not_equal' %}
-                      {% set filter_matches = actual != expected %}
-                    {% elif filter_operator in ['greater', 'less', 'greater_or_equal', 'less_or_equal'] and is_number(actual) and is_number(expected) %}
-                      {% set left = actual | float %}
-                      {% set right = expected | float %}
-                      {% if filter_operator == 'greater' %}
-                        {% set filter_matches = left > right %}
-                      {% elif filter_operator == 'less' %}
-                        {% set filter_matches = left < right %}
-                      {% elif filter_operator == 'greater_or_equal' %}
-                        {% set filter_matches = left >= right %}
-                      {% else %}
-                        {% set filter_matches = left <= right %}
-                      {% endif %}
-                    {% endif %}
-                  {% endif %}
-                  {% if not filter_matches %}
-                    {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
-                  {% else %}
-                    {% set count = current.get('count', 0) | int + 1 %}
-                    {% set required = rule.get('uplinks_to_check', 1) | int(1) %}
-                    {% if count < required %}
-                      {% set ns.states = ns.states + [{'count': count, 'retries': current.get('retries', 0) | int}] %}
+        - if:
+            - condition: template
+              value_template: "{{ wait.trigger is not none }}"
+          then:
+            - variables:
+                evaluation: >-
+                  {% set ns = namespace(states=[], actions=[]) %}
+                  {% set event_entities = wait.trigger.event.data.get('entity_ids', []) %}
+                  {% for rule in rules %}
+                    {% set current = rule_states[loop.index0] %}
+                    {% set uplink_entity = rule.get('uplink_entity', '') | string %}
+                    {% if not rule.get('enabled', true) %}
+                      {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
+                    {% elif uplink_entity not in event_entities %}
+                      {% set ns.states = ns.states + [current] %}
                     {% else %}
-                      {% set comparison_rule = rule.get('comparison_rule', 'uplink_equal_downlink') | string %}
-                      {% set left = states(uplink_entity) | string %}
-                      {% if comparison_rule.endswith('_downlink') %}
-                        {% set right = states(downlink_entity) | string %}
-                        {% set comparison_operator = comparison_rule[7:-9] %}
-                      {% else %}
-                        {% set right = rule.get('comparison_value', '') | string %}
-                        {% set comparison_operator = comparison_rule[7:-6] %}
-                      {% endif %}
-                      {% set comparison_matches = false %}
-                      {% if left not in ['unknown', 'unavailable', 'none', ''] and right not in ['unknown', 'unavailable', 'none', ''] %}
-                        {% if comparison_operator in ['equal', 'not_equal'] and is_number(left) and is_number(right) %}
-                          {% set comparison_matches = (left | float == right | float) if comparison_operator == 'equal' else (left | float != right | float) %}
-                        {% elif comparison_operator == 'equal' %}
-                          {% set comparison_matches = left == right %}
-                        {% elif comparison_operator == 'not_equal' %}
-                          {% set comparison_matches = left != right %}
-                        {% elif comparison_operator in ['greater', 'less', 'greater_or_equal', 'less_or_equal'] and is_number(left) and is_number(right) %}
-                          {% set numeric_left = left | float %}
-                          {% set numeric_right = right | float %}
-                          {% if comparison_operator == 'greater' %}
-                            {% set comparison_matches = numeric_left > numeric_right %}
-                          {% elif comparison_operator == 'less' %}
-                            {% set comparison_matches = numeric_left < numeric_right %}
-                          {% elif comparison_operator == 'greater_or_equal' %}
-                            {% set comparison_matches = numeric_left >= numeric_right %}
+                      {% set downlink_entity = rule.get('downlink_entity', '') | string %}
+                      {% set downlink_device = device_id(downlink_entity) or '' %}
+                      {% set uplink_device = device_id(uplink_entity) or '' %}
+                      {% set valid_scope = downlink_entity and uplink_entity and downlink_device and uplink_device == downlink_device and has_value(downlink_entity) and has_value(uplink_entity) %}
+                      {% set actual = states(downlink_entity) | string %}
+                      {% set expected = rule.get('downlink_filter_value', '') | string %}
+                      {% set filter_operator = rule.get('downlink_filter_operator', 'all') | string %}
+                      {% set filter_matches = false %}
+                      {% if valid_scope and filter_operator == 'all' %}
+                        {% set filter_matches = true %}
+                      {% elif valid_scope and actual not in ['unknown', 'unavailable', 'none', ''] %}
+                        {% if filter_operator in ['equal', 'not_equal'] and is_number(actual) and is_number(expected) %}
+                          {% set filter_matches = (actual | float == expected | float) if filter_operator == 'equal' else (actual | float != expected | float) %}
+                        {% elif filter_operator == 'equal' %}
+                          {% set filter_matches = actual == expected %}
+                        {% elif filter_operator == 'not_equal' %}
+                          {% set filter_matches = actual != expected %}
+                        {% elif filter_operator in ['greater', 'less', 'greater_or_equal', 'less_or_equal'] and is_number(actual) and is_number(expected) %}
+                          {% set left = actual | float %}
+                          {% set right = expected | float %}
+                          {% if filter_operator == 'greater' %}
+                            {% set filter_matches = left > right %}
+                          {% elif filter_operator == 'less' %}
+                            {% set filter_matches = left < right %}
+                          {% elif filter_operator == 'greater_or_equal' %}
+                            {% set filter_matches = left >= right %}
                           {% else %}
-                            {% set comparison_matches = numeric_left <= numeric_right %}
+                            {% set filter_matches = left <= right %}
                           {% endif %}
                         {% endif %}
                       {% endif %}
-                      {% if comparison_matches %}
-                        {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
-                      {% elif current.get('retries', 0) | int >= rule.get('max_retries', 3) | int(3) %}
+                      {% if not filter_matches %}
                         {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
                       {% else %}
-                        {% set ns.states = ns.states + [{'count': 0, 'retries': current.get('retries', 0) | int + 1}] %}
-                        {% set downlink_domain = downlink_entity.split('.')[0] %}
-                        {% set current_downlink_value = states(downlink_entity) | string %}
-                        {% set writable = (downlink_domain == 'number' and is_number(current_downlink_value)) or downlink_domain in ['select', 'text'] or (downlink_domain == 'switch' and current_downlink_value in ['on', 'off']) %}
-                        {% if writable %}
-                          {% set ns.actions = ns.actions + [{'downlink_entity': downlink_entity, 'downlink_domain': downlink_domain, 'current_downlink_value': current_downlink_value}] %}
+                        {% set count = current.get('count', 0) | int + 1 %}
+                        {% set required = rule.get('uplinks_to_check', 1) | int(1) %}
+                        {% if count < required %}
+                          {% set ns.states = ns.states + [{'count': count, 'retries': current.get('retries', 0) | int}] %}
+                        {% else %}
+                          {% set comparison_rule = rule.get('comparison_rule', 'uplink_equal_downlink') | string %}
+                          {% set left = states(uplink_entity) | string %}
+                          {% if comparison_rule.endswith('_downlink') %}
+                            {% set right = states(downlink_entity) | string %}
+                            {% set comparison_operator = comparison_rule[7:-9] %}
+                          {% else %}
+                            {% set right = rule.get('comparison_value', '') | string %}
+                            {% set comparison_operator = comparison_rule[7:-6] %}
+                          {% endif %}
+                          {% set comparison_matches = false %}
+                          {% if left not in ['unknown', 'unavailable', 'none', ''] and right not in ['unknown', 'unavailable', 'none', ''] %}
+                            {% if comparison_operator in ['equal', 'not_equal'] and is_number(left) and is_number(right) %}
+                              {% set comparison_matches = (left | float == right | float) if comparison_operator == 'equal' else (left | float != right | float) %}
+                            {% elif comparison_operator == 'equal' %}
+                              {% set comparison_matches = left == right %}
+                            {% elif comparison_operator == 'not_equal' %}
+                              {% set comparison_matches = left != right %}
+                            {% elif comparison_operator in ['greater', 'less', 'greater_or_equal', 'less_or_equal'] and is_number(left) and is_number(right) %}
+                              {% set numeric_left = left | float %}
+                              {% set numeric_right = right | float %}
+                              {% if comparison_operator == 'greater' %}
+                                {% set comparison_matches = numeric_left > numeric_right %}
+                              {% elif comparison_operator == 'less' %}
+                                {% set comparison_matches = numeric_left < numeric_right %}
+                              {% elif comparison_operator == 'greater_or_equal' %}
+                                {% set comparison_matches = numeric_left >= numeric_right %}
+                              {% else %}
+                                {% set comparison_matches = numeric_left <= numeric_right %}
+                              {% endif %}
+                            {% endif %}
+                          {% endif %}
+                          {% if comparison_matches %}
+                            {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
+                          {% elif current.get('retries', 0) | int >= rule.get('max_retries', 3) | int(3) %}
+                            {% set ns.states = ns.states + [{'count': 0, 'retries': 0}] %}
+                          {% else %}
+                            {% set ns.states = ns.states + [{'count': 0, 'retries': current.get('retries', 0) | int + 1}] %}
+                            {% set downlink_domain = downlink_entity.split('.')[0] %}
+                            {% set current_downlink_value = states(downlink_entity) | string %}
+                            {% set writable = (downlink_domain == 'number' and is_number(current_downlink_value)) or downlink_domain in ['select', 'text'] or (downlink_domain == 'switch' and current_downlink_value in ['on', 'off']) %}
+                            {% if writable %}
+                              {% set ns.actions = ns.actions + [{'downlink_entity': downlink_entity, 'downlink_domain': downlink_domain, 'current_downlink_value': current_downlink_value}] %}
+                            {% endif %}
+                          {% endif %}
                         {% endif %}
                       {% endif %}
                     {% endif %}
-                  {% endif %}
-                {% endif %}
-              {% endfor %}
-              {{ {'states': ns.states, 'actions': ns.actions} }}
+                  {% endfor %}
+                  {{ {'states': ns.states, 'actions': ns.actions} }}
 
-        - variables:
-            rule_states: "{{ evaluation.get('states', rule_states) }}"
+            - variables:
+                rule_states: "{{ evaluation.get('states', rule_states) }}"
 
-        - repeat:
-            for_each: "{{ evaluation.get('actions', []) }}"
-            sequence:
-              - choose:
-                  - conditions:
-                      - condition: template
-                        value_template: >-
-                          {{ repeat.item.get('downlink_domain') == 'number'
-                             and is_number(repeat.item.get('current_downlink_value', '')) }}
-                    sequence:
-                      - action: number.set_value
-                        target:
-                          entity_id: "{{ repeat.item.get('downlink_entity') }}"
-                        data:
-                          value: "{{ repeat.item.get('current_downlink_value') | float }}"
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ repeat.item.get('downlink_domain') == 'select' }}"
-                    sequence:
-                      - action: select.select_option
-                        target:
-                          entity_id: "{{ repeat.item.get('downlink_entity') }}"
-                        data:
-                          option: "{{ repeat.item.get('current_downlink_value') }}"
-                  - conditions:
-                      - condition: template
-                        value_template: >-
-                          {{ repeat.item.get('downlink_domain') == 'switch'
-                             and repeat.item.get('current_downlink_value') == 'on' }}
-                    sequence:
-                      - action: switch.turn_on
-                        target:
-                          entity_id: "{{ repeat.item.get('downlink_entity') }}"
-                  - conditions:
-                      - condition: template
-                        value_template: >-
-                          {{ repeat.item.get('downlink_domain') == 'switch'
-                             and repeat.item.get('current_downlink_value') == 'off' }}
-                    sequence:
-                      - action: switch.turn_off
-                        target:
-                          entity_id: "{{ repeat.item.get('downlink_entity') }}"
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ repeat.item.get('downlink_domain') == 'text' }}"
-                    sequence:
-                      - action: text.set_value
-                        target:
-                          entity_id: "{{ repeat.item.get('downlink_entity') }}"
-                        data:
-                          value: "{{ repeat.item.get('current_downlink_value') }}"
+            - repeat:
+                for_each: "{{ evaluation.get('actions', []) }}"
+                sequence:
+                  - choose:
+                      - conditions:
+                          - condition: template
+                            value_template: >-
+                              {{ repeat.item.get('downlink_domain') == 'number'
+                                 and is_number(repeat.item.get('current_downlink_value', '')) }}
+                        sequence:
+                          - action: number.set_value
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ repeat.item.get('downlink_entity') }}"
+                            data:
+                              value: "{{ repeat.item.get('current_downlink_value') | float }}"
+                      - conditions:
+                          - condition: template
+                            value_template: "{{ repeat.item.get('downlink_domain') == 'select' }}"
+                        sequence:
+                          - action: select.select_option
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ repeat.item.get('downlink_entity') }}"
+                            data:
+                              option: "{{ repeat.item.get('current_downlink_value') }}"
+                      - conditions:
+                          - condition: template
+                            value_template: >-
+                              {{ repeat.item.get('downlink_domain') == 'switch'
+                                 and repeat.item.get('current_downlink_value') == 'on' }}
+                        sequence:
+                          - action: switch.turn_on
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ repeat.item.get('downlink_entity') }}"
+                      - conditions:
+                          - condition: template
+                            value_template: >-
+                              {{ repeat.item.get('downlink_domain') == 'switch'
+                                 and repeat.item.get('current_downlink_value') == 'off' }}
+                        sequence:
+                          - action: switch.turn_off
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ repeat.item.get('downlink_entity') }}"
+                      - conditions:
+                          - condition: template
+                            value_template: "{{ repeat.item.get('downlink_domain') == 'text' }}"
+                        sequence:
+                          - action: text.set_value
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ repeat.item.get('downlink_entity') }}"
+                            data:
+                              value: "{{ repeat.item.get('current_downlink_value') }}"
+
+        - delay:
+            seconds: 1

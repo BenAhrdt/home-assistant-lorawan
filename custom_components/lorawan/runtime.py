@@ -1287,7 +1287,9 @@ class LoRaWANRuntime:
         changed_keys = {
             key
             for key in previous_controls.keys() & controls.keys()
-            if previous_controls[key] != controls[key]
+            if _downlink_control_state_changed(
+                previous_controls[key], controls[key]
+            )
         }
         for key in removed_keys:
             async_dispatcher_send(
@@ -1344,13 +1346,13 @@ class LoRaWANRuntime:
         }
         for parameter in base_profile.get("downlinkParameter", []):
             networks = parameter.get("networks")
-            if networks and device.network not in networks:
+            if not _parameter_matches_network(networks, device.network):
                 continue
             parameters[str(parameter.get("name", ""))] = (base_profile, parameter)
         if profile is not None and profile.get("deviceType") != INTERNAL_BASE_PROFILE["deviceType"]:
             for parameter in profile.get("downlinkParameter", []):
                 networks = parameter.get("networks")
-                if networks and device.network not in networks:
+                if not _parameter_matches_network(networks, device.network):
                     continue
                 parameters[str(parameter.get("name", ""))] = (profile, parameter)
         controls = {}
@@ -1805,6 +1807,34 @@ def _is_diagnostic_value(value: LoRaWANValue) -> bool:
 def _clean_dev_eui(value: str) -> str:
     """Normalize a DevEUI for config lookups."""
     return str(value or "").replace(":", "").replace("-", "").upper()
+
+
+def _parameter_matches_network(networks: Any, network: str) -> bool:
+    """Return whether a parameter is usable for the current network."""
+    if not networks:
+        return True
+    if isinstance(networks, str):
+        return network == networks
+    if not isinstance(networks, (list, tuple, set, frozenset)):
+        return False
+    return network in networks
+
+
+def _downlink_control_state_changed(
+    previous: dict[str, Any], current: dict[str, Any]
+) -> bool:
+    """Return whether an existing downlink entity needs a state refresh.
+
+    The profile descriptor also contains transport settings and the complete
+    profile parameter list. Those fields are needed when the entity sends a
+    value, but changing one profile parameter must not make every other entity
+    look changed. Only fields exposed by the entity or used to select its HA
+    platform are relevant for a state refresh.
+    """
+    return any(
+        previous.get(field) != current.get(field)
+        for field in ("device", "parameter", "platform", "state_options")
+    )
 
 
 def _payload_dev_eui(topic: str, payload: dict[str, Any]) -> str | None:

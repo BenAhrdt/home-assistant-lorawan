@@ -1,7 +1,9 @@
 """Regression coverage for downlink profile and CustomSend serialization."""
 
+import ast
 import importlib.util
 from pathlib import Path
+from typing import Any
 import unittest
 
 
@@ -57,6 +59,85 @@ class CustomSendTests(unittest.TestCase):
             MODULE.custom_send_request("4", self.PROFILE)
         with self.assertRaises(ValueError):
             MODULE.custom_send_request("40,AB", self.PROFILE)
+
+
+class ProfileSafetyTests(unittest.TestCase):
+    def test_malformed_nested_parameters_do_not_break_runtime_profiles(self):
+        profiles = MODULE.merged_profiles(
+            [
+                {
+                    "deviceType": "Test",
+                    "downlinkParameter": [
+                        None,
+                        {"name": "", "type": "number"},
+                        {"name": "Valid", "type": "number"},
+                    ],
+                },
+                {"deviceType": ["not", "a", "type"], "downlinkParameter": []},
+                "not a profile",
+            ]
+        )
+
+        profile = next(item for item in profiles if item["deviceType"] == "Test")
+        self.assertEqual(profile["downlinkParameter"], [{"name": "Valid", "type": "number"}])
+
+    def test_malformed_parameter_list_is_kept_safe_without_mutating_input(self):
+        original = {"deviceType": "Test", "downlinkParameter": {"name": "wrong"}}
+
+        profile = MODULE._runtime_profile(original)
+
+        self.assertEqual(profile["downlinkParameter"], [])
+        self.assertEqual(original["downlinkParameter"], {"name": "wrong"})
+
+    def test_profile_transport_changes_do_not_refresh_unaffected_controls(self):
+        runtime_source = (ROOT / "runtime.py").read_text(encoding="utf-8")
+        tree = ast.parse(runtime_source)
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_downlink_control_state_changed"
+        )
+        namespace = {"Any": Any}
+        exec(
+            compile(
+                ast.fix_missing_locations(
+                    ast.Module(body=[function], type_ignores=[])
+                ),
+                "runtime-control-test",
+                "exec",
+            ),
+            namespace,
+        )
+        changed = namespace["_downlink_control_state_changed"]
+        parameter = {"name": "Existing", "type": "number", "unit": "x"}
+        previous = {
+            "device": "device",
+            "parameter": parameter,
+            "platform": "number",
+            "state_options": {},
+            "profile": {"deviceType": "Test", "downlinkParameter": [parameter]},
+        }
+        profile_with_new_parameter = {
+            "deviceType": "Test",
+            "downlinkParameter": [parameter, {"name": "Added", "type": "number"}],
+        }
+
+        self.assertFalse(
+            changed(
+                previous,
+                {**previous, "profile": profile_with_new_parameter},
+            )
+        )
+        self.assertTrue(
+            changed(
+                previous,
+                {
+                    **previous,
+                    "parameter": {**parameter, "unit": "changed"},
+                },
+            )
+        )
 
 
 if __name__ == "__main__":

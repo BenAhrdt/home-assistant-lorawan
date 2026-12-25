@@ -492,6 +492,137 @@ class RuntimePerformanceTests(unittest.IsolatedAsyncioTestCase):
                 [call.args[1] for call in dispatch.call_args_list],
             )
 
+    async def test_downlink_parameter_add_edit_delete_only_refreshes_affected_controls(self):
+        from custom_components.lorawan import runtime as runtime_module
+        from custom_components.lorawan import uplink_scheduler as scheduler_module
+        from custom_components.lorawan.models import LoRaWANDevice
+
+        class FakeStore:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def async_load(self):
+                return None
+
+            async def async_save(self, _data):
+                return None
+
+        profile = {
+            "deviceType": "Test",
+            "downlinkParameter": [
+                {"name": "Existing", "type": "number", "unit": "x"},
+            ],
+        }
+        hass = SimpleNamespace(
+            loop=asyncio.get_running_loop(),
+            async_create_task=asyncio.create_task,
+            data={},
+        )
+        entry = SimpleNamespace(
+            entry_id="entry",
+            data={"downlink_profiles": [profile]},
+            options={},
+        )
+        with (
+            patch.object(runtime_module, "Store", FakeStore),
+            patch.object(scheduler_module, "Store", FakeStore),
+            patch.object(runtime_module, "async_dispatcher_send") as dispatch,
+            patch.object(runtime_module.er, "async_get", return_value=SimpleNamespace()),
+            patch.object(
+                runtime_module.er,
+                "async_entries_for_config_entry",
+                return_value=[],
+            ),
+        ):
+            runtime = runtime_module.LoRaWANRuntime(hass, entry)
+            runtime.devices["AABB"] = LoRaWANDevice(
+                "app", "app", "AABB", "device", "device", "Test", "ttn"
+            )
+            runtime._refresh_downlink_controls("AABB")
+
+            changed_profile = {
+                **profile,
+                "downlinkParameter": [
+                    *profile["downlinkParameter"],
+                    {"name": "Added", "type": "number", "unit": "y"},
+                ],
+            }
+            dispatch.reset_mock()
+            self.assertTrue(
+                runtime.apply_entry_data(
+                    {"downlink_profiles": [changed_profile]}, {}
+                )
+            )
+            signals = [call.args[1] for call in dispatch.call_args_list]
+            self.assertIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_ADD_DOWNLINK_CONTROL, "entry"
+                ),
+                signals,
+            )
+            self.assertNotIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_UPDATE_DOWNLINK_CONTROLS, "entry"
+                ),
+                signals,
+            )
+
+            deleted_profile = {
+                **profile,
+                "downlinkParameter": [profile["downlinkParameter"][0]],
+            }
+            dispatch.reset_mock()
+            self.assertTrue(
+                runtime.apply_entry_data(
+                    {"downlink_profiles": [deleted_profile]}, {}
+                )
+            )
+            signals = [call.args[1] for call in dispatch.call_args_list]
+            self.assertIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_REMOVE_DOWNLINK_CONTROL, "entry"
+                ),
+                signals,
+            )
+            self.assertNotIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_UPDATE_DOWNLINK_CONTROLS, "entry"
+                ),
+                signals,
+            )
+
+            edited_profile = {
+                **profile,
+                "downlinkParameter": [
+                    {"name": "Existing", "type": "number", "unit": "changed"},
+                ],
+            }
+            dispatch.reset_mock()
+            self.assertTrue(
+                runtime.apply_entry_data(
+                    {"downlink_profiles": [edited_profile]}, {}
+                )
+            )
+            signals = [call.args[1] for call in dispatch.call_args_list]
+            self.assertIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_UPDATE_DOWNLINK_CONTROLS, "entry"
+                ),
+                signals,
+            )
+            self.assertNotIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_ADD_DOWNLINK_CONTROL, "entry"
+                ),
+                signals,
+            )
+            self.assertNotIn(
+                runtime_module.signal_for_entry(
+                    runtime_module.SIGNAL_REMOVE_DOWNLINK_CONTROL, "entry"
+                ),
+                signals,
+            )
+
     async def test_safe_entry_update_does_not_reload_runtime(self):
         import custom_components.lorawan as integration
 

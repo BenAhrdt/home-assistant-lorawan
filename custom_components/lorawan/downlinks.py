@@ -151,13 +151,45 @@ def merged_profiles(configured: list[dict[str, Any]] | None) -> list[dict[str, A
         **{profile["deviceType"]: deepcopy(profile) for profile in BUILTIN_PROFILES},
     }
     for profile in configured or []:
-        if profile.get("deviceType"):
-            device_type = str(profile["deviceType"])
-            if profile.get("_deleted"):
+        safe_profile = _runtime_profile(profile)
+        if safe_profile is not None:
+            device_type = safe_profile["deviceType"]
+            if safe_profile.get("_deleted"):
                 profiles.pop(device_type, None)
             else:
-                profiles[device_type] = deepcopy(profile)
+                profiles[device_type] = safe_profile
     return list(profiles.values())
+
+
+def _runtime_profile(profile: Any) -> dict[str, Any] | None:
+    """Return a safe runtime copy of one persisted profile.
+
+    Profile data is user-editable JSON and older versions did not validate the
+    nested parameter list. Keep the persisted object untouched, but do not let
+    a malformed entry create an entity with an empty name or raise while the
+    MQTT runtime is rebuilding controls. Valid parameters and all unrelated
+    profile fields remain unchanged in the copy.
+    """
+    if not isinstance(profile, dict):
+        return None
+    device_type = profile.get("deviceType")
+    if not isinstance(device_type, str) or not device_type.strip():
+        return None
+
+    result = deepcopy(profile)
+    result["deviceType"] = device_type
+    parameters = result.get("downlinkParameter", [])
+    if not isinstance(parameters, list):
+        result["downlinkParameter"] = []
+    else:
+        result["downlinkParameter"] = [
+            parameter
+            for parameter in parameters
+            if isinstance(parameter, dict)
+            and isinstance(parameter.get("name"), str)
+            and parameter.get("name", "").strip()
+        ]
+    return result
 
 
 def profile_for_device(profiles: list[dict[str, Any]], device_type: str | None) -> dict[str, Any] | None:

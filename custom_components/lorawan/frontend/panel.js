@@ -1715,6 +1715,7 @@ class LoRaWANPanel extends HTMLElement {
 
   async _deleteProfile(profile) {
     if (!profile) return;
+    if (this._profileEditor?.saving) return;
     const configured = this._downlinks.configured_profiles || [];
     const message = this._language() === "de"
       ? `Downlink-Profil „${profile.deviceType}“ wirklich löschen?`
@@ -1741,6 +1742,7 @@ class LoRaWANPanel extends HTMLElement {
 
   async _restoreDefaultProfile(profile) {
     if (!profile) return;
+    if (this._profileEditor?.saving) return;
     const message = this._language() === "de"
       ? `Lokale Änderungen an „${profile.deviceType}“ verwerfen und den Standard wiederherstellen?`
       : `Discard local changes to “${profile.deviceType}” and restore its default?`;
@@ -1870,15 +1872,16 @@ class LoRaWANPanel extends HTMLElement {
 
   async _saveProfile(event) {
     event.preventDefault();
-    if (this._profileEditor?.saving) return;
+    const editor = this._profileEditor;
+    if (!editor || editor.saving) return;
     const data = new FormData(event.currentTarget);
     const controls = event.currentTarget.querySelectorAll("input, select, button");
-    this._profileEditor.saving = true;
+    editor.saving = true;
     controls.forEach((control) => { control.disabled = true; });
     const saveButton = event.currentTarget.querySelector('button[type="submit"]');
     if (saveButton) saveButton.textContent = this._t("saving");
     try {
-      const old = this._cloneProfile(this._profileEditor);
+      const old = this._cloneProfile(editor);
       if (old) delete old.saving;
       if (!old || !Array.isArray(old.downlinkParameter)) {
         throw new Error("Kein zu speicherndes Downlink-Profil vorhanden");
@@ -1938,9 +1941,10 @@ class LoRaWANPanel extends HTMLElement {
         return result;
       };
       const sendWithUplink = String(data.get("sendWithUplink") || "disabled");
+      const deviceType = String(data.get("deviceType") || "").trim();
       const profile = {
         ...old,
-        deviceType: String(data.get("deviceType") || ""),
+        deviceType,
         sendWithUplink,
         downlinkParameter: old.downlinkParameter.map(parameter),
       };
@@ -1951,6 +1955,14 @@ class LoRaWANPanel extends HTMLElement {
         profile.confirmed = data.get("confirmed") === "on";
       }
       if (!profile.deviceType || !Array.isArray(profile.downlinkParameter)) throw new Error("deviceType und downlinkParameter sind erforderlich");
+      const parameterNames = new Set();
+      for (const item of profile.downlinkParameter) {
+        const parameterName = item.name.trim();
+        if (!parameterName) throw new Error("Jeder Downlink-Parameter benötigt einen Namen");
+        const parameterKey = parameterName.toLowerCase();
+        if (parameterNames.has(parameterKey)) throw new Error(`Downlink-Parameter „${item.name}“ ist doppelt vorhanden`);
+        parameterNames.add(parameterKey);
+      }
       const current = (this._downlinks.configured_profiles || []).filter((item) => item.deviceType !== old.deviceType && item.deviceType !== profile.deviceType);
       current.push(profile);
       await this._hass.callService("lorawan", "configure_downlink_profiles", { downlink_profiles: current });
@@ -1960,10 +1972,10 @@ class LoRaWANPanel extends HTMLElement {
       this._downlinkProfile = profile.deviceType;
       this._render();
     } catch (error) {
-      this._profileEditor.saving = false;
+      if (this._profileEditor === editor) this._profileEditor.saving = false;
       controls.forEach((control) => { control.disabled = false; });
       if (saveButton) saveButton.textContent = this._t("saveProfile");
-      window.alert(this._t("saveFailed"));
+      window.alert(`${this._t("saveFailed")}: ${error.message || error}`);
     }
   }
 

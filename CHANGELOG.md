@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.65 - 2026-12-25
+
+- Der Blueprint zur Downlink-Rückmeldung verwendet keine unbeschränkte
+  `while: true`-Überwachung mehr. Ereignisanzahl und Laufzeit sind begrenzt,
+  Timeout-Prüfungen erfolgen höchstens einmal pro Minute und fehlerhafte
+  Downlink-Serviceaufrufe beenden den Lauf nicht vorzeitig.
+- Das Speichern eines Downlink-Profils aktualisiert nur betroffene Entitäten;
+  Anlegen, Ändern und Löschen von Parametern lösen keine unnötigen
+  Voll-Refreshs oder MQTT-Reconnects mehr aus.
+- Unvollständige gespeicherte Downlink-Parameter werden zur Laufzeit sicher
+  ignoriert, ohne die bestehende Persistenz destruktiv zu migrieren. Die
+  Panel-Validierung verhindert leere und doppelte Parameternamen.
+
 ## 0.1.64 - 2026-12-24
 
 - Das Speichern eines Geräteeinstellungsdialogs löst bei unveränderten oder

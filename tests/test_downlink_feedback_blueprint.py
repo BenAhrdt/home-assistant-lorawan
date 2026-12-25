@@ -101,6 +101,9 @@ class DownlinkFeedbackBlueprintTests(unittest.TestCase):
         self.assertIsNotNone(template)
         return template
 
+    def monitoring_repeat(self):
+        return self.blueprint["actions"][2]["repeat"]
+
     def evaluate(self, *, rule=None, rule_state=None, entity=None, event_entities=None):
         active_rule = rule or self.rule
         context = {
@@ -122,7 +125,20 @@ class DownlinkFeedbackBlueprintTests(unittest.TestCase):
 
     def test_repeatable_rule_input_and_entity_event_trigger(self):
         metadata = self.blueprint["blueprint"]
-        self.assertEqual(set(metadata["input"]), {"rules"})
+        self.assertEqual(
+            set(metadata["input"]),
+            {"rules", "max_monitoring_hours", "max_monitoring_events"},
+        )
+        self.assertEqual(metadata["input"]["max_monitoring_hours"]["default"], 24)
+        self.assertEqual(metadata["input"]["max_monitoring_events"]["default"], 1000)
+        self.assertEqual(
+            metadata["input"]["max_monitoring_hours"]["selector"]["number"]["max"],
+            168,
+        )
+        self.assertEqual(
+            metadata["input"]["max_monitoring_events"]["selector"]["number"]["max"],
+            4000,
+        )
         rules_input = metadata["input"]["rules"]
         selector = rules_input["selector"]["object"]
         self.assertTrue(selector["multiple"])
@@ -146,16 +162,55 @@ class DownlinkFeedbackBlueprintTests(unittest.TestCase):
             },
         )
         self.assertEqual(self.blueprint["mode"], "single")
-        self.assertEqual(self.blueprint["triggers"][0], {
-            "trigger": "homeassistant",
-            "event": "start",
-        })
-        self.assertEqual(self.blueprint["triggers"][1], {
-            "trigger": "time_pattern",
-            "minutes": "/1",
-        })
-        wait = self.blueprint["actions"][2]["repeat"]["sequence"][0]["wait_for_trigger"]
+        self.assertEqual(
+            self.blueprint["triggers"],
+            [{"trigger": "homeassistant", "event": "start"}],
+        )
+        monitor = self.monitoring_repeat()
+        while_condition = monitor["while"][0]["value_template"]
+        self.assertNotIn("{{ true }}", while_condition)
+        self.assertIn("repeat.index", while_condition)
+        self.assertIn("max_monitoring_events", while_condition)
+        self.assertIn("monitor_started_at", while_condition)
+        wait = monitor["sequence"][0]["wait_for_trigger"]
         self.assertEqual(wait, [{"trigger": "event", "event_type": "lorawan_entities_updated"}])
+        self.assertEqual(monitor["sequence"][0]["timeout"], {"minutes": 1})
+        self.assertTrue(monitor["sequence"][0]["continue_on_timeout"])
+        wait_guard = monitor["sequence"][1]["if"][0]["value_template"]
+        self.assertIn("wait.trigger is not none", wait_guard)
+        self.assertEqual(monitor["sequence"][2]["delay"], {"seconds": 1})
+        retry_repeat = monitor["sequence"][1]["then"][2]["repeat"]
+        self.assertIn("for_each", retry_repeat)
+        self.assertNotIn("while", retry_repeat)
+        self.assertNotIn("until", retry_repeat)
+
+    def test_successful_feedback_resets_count_and_retries(self):
+        result = self.evaluate()
+        self.assertEqual(result, {"states": [{"count": 0, "retries": 0}], "actions": []})
+
+    def test_timeout_does_not_evaluate_or_retry(self):
+        monitor = self.monitoring_repeat()
+        timeout_wait = monitor["sequence"][0]
+        timeout_guard = monitor["sequence"][1]
+        self.assertTrue(timeout_wait["continue_on_timeout"])
+        self.assertEqual(timeout_wait["timeout"], {"minutes": 1})
+        self.assertEqual(timeout_guard["if"][0]["value_template"], "{{ wait.trigger is not none }}")
+        self.assertIn("evaluation", timeout_guard["then"][0]["variables"])
+
+    def test_exhausted_retries_do_not_create_another_downlink(self):
+        self.values["sensor.target_temperature"] = "20.0"
+        result = self.evaluate(rule_state={"count": 0, "retries": 3})
+        self.assertEqual(result, {"states": [{"count": 0, "retries": 0}], "actions": []})
+
+    def test_unavailable_downlink_is_not_retried(self):
+        self.values["number.target_temperature"] = "unavailable"
+        result = self.evaluate()
+        self.assertEqual(result, {"states": [{"count": 0, "retries": 0}], "actions": []})
+
+    def test_unavailable_feedback_is_not_retried(self):
+        self.values["sensor.target_temperature"] = "unavailable"
+        result = self.evaluate()
+        self.assertEqual(result, {"states": [{"count": 0, "retries": 0}], "actions": []})
 
     def test_uplink_updates_are_counted_before_comparison(self):
         rule = {**self.rule, "uplinks_to_check": 2}
@@ -232,7 +287,7 @@ class DownlinkFeedbackBlueprintTests(unittest.TestCase):
         self.assertEqual(result, {"states": [{"count": 0, "retries": 0}], "actions": []})
 
     def test_retry_actions_cover_supported_domains(self):
-        actions = self.blueprint["actions"][2]["repeat"]["sequence"][3]["repeat"]["sequence"][0]["choose"]
+        actions = self.monitoring_repeat()["sequence"][1]["then"][2]["repeat"]["sequence"][0]["choose"]
         self.assertEqual(
             {
                 item["sequence"][0]["action"]
@@ -246,6 +301,8 @@ class DownlinkFeedbackBlueprintTests(unittest.TestCase):
                 "text.set_value",
             },
         )
+        for item in actions:
+            self.assertTrue(item["sequence"][0]["continue_on_error"])
 
 
 if __name__ == "__main__":

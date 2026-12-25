@@ -104,17 +104,29 @@ werden standardmäßig nach zwei passenden Uplink-Aktualisierungen geprüft. Der
 Aktivierungsstatus wird zusätzlich in der Regelübersicht angezeigt.
 
 Der optionale Downlink-Filter kann auf **Alle Werte**, Gleich, Ungleich,
-Größer, Kleiner, Größer/Gleich oder Kleiner/Gleich gesetzt werden. Eine
+Größer, Kleiner, Größer/Gleich oder Kleiner/Gleich gesetzt werden.
 Der Blueprint speichert keinen früheren Sollwert, sondern liest den aktuellen
 Downlink bei jeder Prüfung. Downlink und Rückmelde-Entität werden zur Laufzeit
 auf dasselbe Gerät geprüft; eine fremde oder geräteübergreifend kombinierte
 Entität wird sicher abgewiesen.
 
-[![Blueprint importieren](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fraw.githubusercontent.com%2FBenAhrdt%2Fhome-assistant-lorawan%2Fmain%2Fblueprints%2Fautomation%2Florawan%2Fdownlink_feedback_retry_entities_v3.yaml)
+Der Überwachungslauf ist gegen Endlosschleifen geschützt: Er endet nach der
+konfigurierten maximalen Laufzeit oder Ereignisanzahl; pro Regel begrenzt
+**Maximale Wiederholungen** die erneuten Downlink-Schreibvorgänge. Bei einem
+Timeout wird höchstens einmal pro Minute geprüft, und ein nicht verfügbares
+Downlink-Ziel bricht die Automation nicht ab. Die bisherigen Regel-Eingaben
+bleiben erhalten; die neuen globalen Grenzen werden mit sicheren Standardwerten
+angelegt.
+
+[![Blueprint importieren](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fraw.githubusercontent.com%2FBenAhrdt%2Fhome-assistant-lorawan%2F0.1.65%2Fblueprints%2Fautomation%2Florawan%2Fdownlink_feedback_retry_entities_v3.yaml)
 
 Die ausführliche [Wiki-Anleitung](https://github.com/BenAhrdt/home-assistant-lorawan/wiki/07.05.-Blueprint-Downlink-feedback)
 beschreibt Einrichtung und Vergleichsregeln. Ein Uplink-Zeittrigger am Gerät ist
-für diesen Blueprint nicht erforderlich.
+für diesen Blueprint nicht erforderlich. Nach einer Änderung der Blueprint-Datei
+muss der Blueprint in Home Assistant aktualisiert bzw. erneut über den
+versionsgebundenen Raw-Link importiert werden; bestehende Automationen
+übernehmen die Repository-Datei nicht automatisch. Danach die Automation neu
+laden und die neuen Laufzeitgrenzen prüfen.
 
 ### Automatische Intervallsteuerung
 
