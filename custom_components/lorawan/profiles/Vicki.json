@@ -384,6 +384,26 @@
       "limitMaxValue": 0,
       "withStates": false,
       "statesValue": ""
+    },
+    {
+      "name": "ControlRange",
+      "type": "number",
+      "port": 1,
+      "lengthInByte": 1,
+      "multiplyfaktor": 1,
+      "priority": "NORMAL",
+      "confirmed": false,
+      "crc": "noCrc",
+      "front": "4F00",
+      "end": "50",
+      "decimalPlaces": 0,
+      "unit": "%",
+      "swap": false,
+      "limitMin": true,
+      "limitMax": true,
+      "withStates": false,
+      "limitMinValue": 30,
+      "limitMaxValue": 100
     }
   ]
 }

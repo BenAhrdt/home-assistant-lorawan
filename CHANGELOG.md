@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.67 - 2026-12-25
+
+- Das Vicki-Profil enthält jetzt den Downlink-Parameter `ControlRange` mit
+  Wertebereich 30–100 Prozent und dem Payload-Schema `4F00` / `50`.
+
 ## 0.1.66 - 2026-12-25
 
 - Neue Downlink-Parameter werden im Profil-Editor sofort geöffnet und der

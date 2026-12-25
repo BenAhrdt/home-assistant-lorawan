@@ -27,7 +27,8 @@ Version **0.1.64** (2026-12-24).
   percentage values are displayed without decimal places by default.
 - Creates binary sensor entities for boolean decoded values.
 - Supports downlinks, including optimistic switch controls that retain their
-  displayed state across Home Assistant restarts.
+  displayed state across Home Assistant restarts. The bundled Vicki profile
+  includes the `ControlRange` number parameter (30–100%).
 - Supports user-composed Home Assistant entities that combine existing LoRaWAN
   uplink values with downlink controls:
   - Climate

@@ -62,6 +62,21 @@ class CustomSendTests(unittest.TestCase):
 
 
 class ProfileSafetyTests(unittest.TestCase):
+    def test_vicki_includes_control_range_parameter(self):
+        profile = next(
+            item for item in MODULE.BUILTIN_PROFILES if item["deviceType"] == "Vicki"
+        )
+        parameter = next(
+            item for item in profile["downlinkParameter"] if item["name"] == "ControlRange"
+        )
+
+        self.assertEqual(parameter["type"], "number")
+        self.assertEqual(parameter["front"], "4F00")
+        self.assertEqual(parameter["end"], "50")
+        self.assertEqual(parameter["unit"], "%")
+        self.assertEqual(parameter["limitMinValue"], 30)
+        self.assertEqual(parameter["limitMaxValue"], 100)
+
     def test_malformed_nested_parameters_do_not_break_runtime_profiles(self):
         profiles = MODULE.merged_profiles(
             [
