@@ -8,11 +8,11 @@ from homeassistant.const import STATE_ON
 from homeassistant.core import Event, callback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     DOMAIN,
     SIGNAL_UPDATE_COMPOSITE_ENTITIES,
+    SIGNAL_UPDATE_ENTITY,
     device_identifier,
     signal_for_entry,
 )
@@ -22,6 +22,7 @@ class LoRaWANCompositeEntity:
     """Mixin that connects a composed entity to source entities."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
     def _init_composite(self, runtime, dev_eui: str, definition: dict, domain: str) -> None:
         self.runtime = runtime
@@ -55,10 +56,22 @@ class LoRaWANCompositeEntity:
                     self.hass, entity_ids, self._async_composite_source_changed
                 )
             )
+        self.async_on_remove(
+            self.runtime.add_dispatcher_listener(
+                signal_for_entry(SIGNAL_UPDATE_ENTITY, self.runtime.entry.entry_id),
+                self._async_runtime_state_changed,
+            )
+        )
+
+    @callback
+    def _async_runtime_state_changed(self, entity_key: str) -> None:
+        """Refresh availability when the synthetic device-online value changes."""
+        if entity_key == f"{self.runtime.entry.entry_id}_{self.dev_eui}_device_online":
+            self.runtime.write_entity_state(self)
 
     @callback
     def _async_composite_source_changed(self, _event: Event) -> None:
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     def _state(self, key: str) -> str | None:
         entity_id = self.definition.get(key)
@@ -219,8 +232,7 @@ def setup_dynamic_composed_entities(
 
     entry.async_on_unload(cancel_reconcile_task)
     entry.async_on_unload(
-        async_dispatcher_connect(
-            hass,
+        runtime.add_dispatcher_listener(
             signal_for_entry(SIGNAL_UPDATE_COMPOSITE_ENTITIES, entry.entry_id),
             updated,
         )

@@ -41,10 +41,22 @@ async def async_setup_entry(
     for key in runtime.downlink_controls_for_platform("select"):
         add(key)
     entry.async_on_unload(
-        add_runtime_listener(hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add)
+        add_runtime_listener(
+            hass,
+            SIGNAL_ADD_DOWNLINK_CONTROL,
+            entry.entry_id,
+            add,
+            runtime=runtime,
+        )
     )
     entry.async_on_unload(
-        add_runtime_listener(hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove)
+        add_runtime_listener(
+            hass,
+            SIGNAL_REMOVE_DOWNLINK_CONTROL,
+            entry.entry_id,
+            remove,
+            runtime=runtime,
+        )
     )
 
 
@@ -69,4 +81,4 @@ class LoRaWANDownlinkSelect(LoRaWANDownlinkEntity, SelectEntity):
             raise ValueError(f"Unbekannte Auswahl: {option}")
         self._send(raw_value)
         self._attr_current_option = option
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

@@ -7,7 +7,6 @@ from collections.abc import Callable
 from typing import Any
 
 from homeassistant.helpers.entity import DeviceInfo, Entity
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.core import callback
 
 from .const import (
@@ -26,6 +25,7 @@ class LoRaWANEntity(Entity):
     """Base LoRaWAN entity."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
     def __init__(self, runtime: LoRaWANRuntime, entity_key: str) -> None:
         self.runtime = runtime
@@ -104,8 +104,7 @@ class LoRaWANEntity(Entity):
 
     async def async_added_to_hass(self) -> None:
         """Register update listener."""
-        self._unsub_update = async_dispatcher_connect(
-            self.hass,
+        self._unsub_update = self.runtime.add_dispatcher_listener(
             signal_for_entry(SIGNAL_UPDATE_ENTITY, self.runtime.entry.entry_id),
             self._handle_update_signal,
         )
@@ -119,7 +118,7 @@ class LoRaWANEntity(Entity):
     @callback
     def _handle_update_signal(self, entity_key: str) -> None:
         if entity_key == self.entity_key:
-            self.async_write_ha_state()
+            self.runtime.write_entity_state(self)
             self.runtime.schedule_entity_update(self.entity_id)
 
 

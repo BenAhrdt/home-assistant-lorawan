@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 import threading
+from time import perf_counter
 import types
 import unittest
 from types import SimpleNamespace
@@ -888,6 +889,159 @@ class RuntimePerformanceTests(unittest.IsolatedAsyncioTestCase):
             )
             if runtime._cache_save_handle is not None:
                 runtime._cache_save_handle.cancel()
+
+    async def test_performance_diagnostics_are_bounded_and_opt_in(self):
+        from custom_components.lorawan import runtime as runtime_module
+        from custom_components.lorawan import uplink_scheduler as scheduler_module
+        from custom_components.lorawan.models import LoRaWANDevice, LoRaWANValue
+
+        class FakeStore:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def async_load(self):
+                return None
+
+            async def async_save(self, _data):
+                return None
+
+        hass = SimpleNamespace(
+            loop=asyncio.get_running_loop(),
+            async_create_task=asyncio.create_task,
+            data={},
+        )
+        entry = SimpleNamespace(entry_id="entry", data={}, options={})
+        with (
+            patch.object(runtime_module, "Store", FakeStore),
+            patch.object(scheduler_module, "Store", FakeStore),
+            patch.object(runtime_module, "async_dispatcher_send"),
+        ):
+            runtime = runtime_module.LoRaWANRuntime(hass, entry)
+            entity = SimpleNamespace(async_write_ha_state=Mock())
+            runtime.write_entity_state(entity)
+            self.assertFalse(runtime._performance_enabled)
+            self.assertEqual(runtime.performance_status()["metrics"]["timings"]["entity_state_write"]["count"], 0)
+
+            runtime.enable_performance_diagnostics(60)
+            runtime.write_entity_state(entity)
+            runtime._dispatcher_listener_counts["signal"] = 3
+            runtime._send_dispatcher("signal", "value")
+            runtime._event_loop_lag_probe(hass.loop.time() - 0.01)
+
+            device = LoRaWANDevice("app", "app", "AABB", "device", "device", network="ttn")
+            runtime._store_value(
+                device,
+                LoRaWANValue("temperature", "Temperature", 20, "temperature", {"f_cnt": 1}),
+            )
+            runtime._store_value(
+                device,
+                LoRaWANValue("temperature", "Temperature", 20, "temperature", {"f_cnt": 2}),
+            )
+            runtime.async_save_cache = AsyncMock()
+            status = runtime.performance_status()
+            metrics = status["metrics"]
+            self.assertTrue(status["enabled"])
+            self.assertEqual(metrics["entity_state_writes"], 1)
+            self.assertEqual(metrics["changed_values"], 2)
+            self.assertEqual(metrics["attribute_only_updates"], 1)
+            self.assertEqual(metrics["max_dispatcher_listener_count"], 3)
+            self.assertGreater(metrics["timings"]["dispatcher"]["count"], 0)
+            self.assertGreater(metrics["timings"]["event_loop_lag"]["count"], 0)
+            self.assertIsNotNone(status["remaining_seconds"])
+
+            runtime.disable_performance_diagnostics()
+            self.assertFalse(runtime._performance_enabled)
+            self.assertIsNone(runtime._performance_stop_handle)
+            self.assertIsNone(runtime._performance_lag_handle)
+
+    async def test_mqtt_diagnostic_phases_count_without_payload_contents(self):
+        from custom_components.lorawan import runtime as runtime_module
+        from custom_components.lorawan import uplink_scheduler as scheduler_module
+
+        class FakeStore:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def async_load(self):
+                return None
+
+            async def async_save(self, _data):
+                return None
+
+        hass = SimpleNamespace(
+            loop=asyncio.get_running_loop(),
+            async_create_task=asyncio.create_task,
+            data={},
+        )
+        entry = SimpleNamespace(entry_id="entry", data={}, options={})
+        payload = {
+            "end_device_ids": {
+                "device_id": "meter",
+                "dev_eui": "AABB",
+                "application_ids": {"application_id": "app"},
+            },
+            "uplink_message": {
+                "decoded_payload": {"temperature": 20.5, "alarm": False},
+                "frm_payload": "AQI=",
+                "f_cnt": 7,
+            },
+        }
+        with (
+            patch.object(runtime_module, "Store", FakeStore),
+            patch.object(scheduler_module, "Store", FakeStore),
+            patch.object(runtime_module, "async_dispatcher_send"),
+        ):
+            runtime = runtime_module.LoRaWANRuntime(hass, entry)
+            runtime.enable_performance_diagnostics(60)
+            runtime._async_message_received(
+                "v3/app/devices/meter/up",
+                json.dumps(payload),
+                len(json.dumps(payload).encode()),
+                perf_counter() - 0.01,
+            )
+            self.assertIsNotNone(runtime._cache_save_handle)
+            runtime._cache_save_handle.cancel()
+            metrics = runtime.performance_status()["metrics"]
+            self.assertEqual(metrics["messages"], 1)
+            self.assertGreater(metrics["payload_bytes"], 0)
+            self.assertGreater(metrics["normalized_values"], 0)
+            self.assertEqual(metrics["timings"]["json"]["count"], 1)
+            self.assertEqual(metrics["timings"]["normalization"]["count"], 1)
+            self.assertEqual(metrics["timings"]["mqtt_queue_wait"]["count"], 1)
+            serialized = json.dumps(runtime.performance_status())
+            self.assertNotIn("temperature", serialized)
+            self.assertNotIn("AQI=", serialized)
+
+    async def test_unload_cancels_performance_timers(self):
+        from custom_components.lorawan import runtime as runtime_module
+        from custom_components.lorawan import uplink_scheduler as scheduler_module
+
+        class FakeStore:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def async_load(self):
+                return None
+
+            async def async_save(self, _data):
+                return None
+
+        hass = SimpleNamespace(
+            loop=asyncio.get_running_loop(),
+            async_create_task=asyncio.create_task,
+            data={},
+        )
+        entry = SimpleNamespace(entry_id="entry", data={}, options={})
+        with (
+            patch.object(runtime_module, "Store", FakeStore),
+            patch.object(scheduler_module, "Store", FakeStore),
+        ):
+            runtime = runtime_module.LoRaWANRuntime(hass, entry)
+            runtime.enable_performance_diagnostics(60)
+            await runtime.async_stop()
+            self.assertFalse(runtime._performance_enabled)
+            self.assertIsNone(runtime._performance_stop_handle)
+            self.assertIsNone(runtime._performance_lag_handle)
 
     async def test_burst_uplinks_are_processed_on_one_event_loop_turn(self):
         from custom_components.lorawan import runtime as runtime_module

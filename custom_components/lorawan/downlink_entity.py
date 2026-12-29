@@ -7,8 +7,6 @@ from typing import Any
 from homeassistant.helpers.entity import DeviceInfo, Entity
 from homeassistant.core import callback
 
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
-
 from .const import DOMAIN, SIGNAL_UPDATE_DOWNLINK_CONTROLS, device_identifier, signal_for_entry
 from .control_references import control_key
 from .runtime import LoRaWANRuntime
@@ -18,6 +16,7 @@ class LoRaWANDownlinkEntity(Entity):
     """Base class for one device-specific downlink parameter."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
 
     def __init__(self, runtime: LoRaWANRuntime, entity_key: str) -> None:
         self.runtime = runtime
@@ -67,8 +66,7 @@ class LoRaWANDownlinkEntity(Entity):
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass,
+            self.runtime.add_dispatcher_listener(
                 signal_for_entry(
                     SIGNAL_UPDATE_DOWNLINK_CONTROLS, self.runtime.entry.entry_id
                 ),
@@ -80,4 +78,4 @@ class LoRaWANDownlinkEntity(Entity):
     def _async_update_control(self) -> None:
         if self.control is None:
             return
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

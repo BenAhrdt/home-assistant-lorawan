@@ -73,24 +73,24 @@ class LoRaWANVacuum(LoRaWANCompositeEntity, StateVacuumEntity):
     async def async_start(self) -> None:
         await self._async_command("start_command_entity_id")
         self._optimistic_activity = VacuumActivity.CLEANING
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_pause(self) -> None:
         await self._async_command("pause_command_entity_id")
         self._optimistic_activity = VacuumActivity.PAUSED
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_stop(self, **kwargs: Any) -> None:
         await self._async_command("stop_command_entity_id")
         self._optimistic_activity = VacuumActivity.IDLE
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_return_to_base(self, **kwargs: Any) -> None:
         await self._async_command("return_command_entity_id")
         self._optimistic_activity = VacuumActivity.RETURNING
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
         await self._async_select("fan_speed_command_entity_id", fan_speed)
         self._optimistic_fan_speed = fan_speed
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

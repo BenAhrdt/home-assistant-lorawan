@@ -33,7 +33,15 @@ def setup_schedule_entities(runtime, entry, async_add_entities, platform):
 
     for dev_eui in runtime.devices:
         add(dev_eui)
-    entry.async_on_unload(add_runtime_listener(runtime.hass, SIGNAL_DEVICE_ADDED, entry.entry_id, add))
+    entry.async_on_unload(
+        add_runtime_listener(
+            runtime.hass,
+            SIGNAL_DEVICE_ADDED,
+            entry.entry_id,
+            add,
+            runtime=runtime,
+        )
+    )
 
 
 class ScheduleEntity(Entity):
@@ -68,9 +76,17 @@ class ScheduleEntity(Entity):
         @callback
         def update(dev_eui):
             if dev_eui == self.dev_eui:
-                self.async_write_ha_state()
+                self.runtime.write_entity_state(self)
 
-        self.async_on_remove(add_runtime_listener(self.hass, SIGNAL, self.runtime.entry.entry_id, update))
+        self.async_on_remove(
+            add_runtime_listener(
+                self.hass,
+                SIGNAL,
+                self.runtime.entry.entry_id,
+                update,
+                runtime=self.runtime,
+            )
+        )
 
 
 class ScheduleMode(ScheduleEntity, SelectEntity):

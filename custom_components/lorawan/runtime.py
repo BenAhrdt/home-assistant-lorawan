@@ -82,6 +82,9 @@ MQTT_RECONNECT_MAX_DELAY = 60
 MQTT_CONNECT_TIMEOUT = 10
 MQTT_SHUTDOWN_TIMEOUT = 10
 CACHE_SAVE_DELAY = 1.0
+PERFORMANCE_DIAGNOSTIC_DEFAULT_SECONDS = 300
+PERFORMANCE_DIAGNOSTIC_MAX_SECONDS = 3600
+PERFORMANCE_EVENT_LOOP_LAG_INTERVAL = 1.0
 
 COMPOSITE_CONFIG_KEYS = {
     "climate": "device_climate_entities",
@@ -92,6 +95,52 @@ COMPOSITE_CONFIG_KEYS = {
     "lawn_mower": "device_lawn_mower_entities",
     "vacuum": "device_vacuum_entities",
 }
+
+
+def _new_timing_stats() -> dict[str, Any]:
+    """Return one bounded aggregate timing structure."""
+    return {"count": 0, "total_ms": 0.0, "max_ms": 0.0, "last_ms": None}
+
+
+def _new_performance_stats() -> dict[str, Any]:
+    """Return bounded performance counters without payload contents."""
+    return {
+        "messages": 0,
+        "duplicate_values": 0,
+        "state_update_signals": 0,
+        "entity_updates": 0,
+        "entity_state_writes": 0,
+        "cache_saves": 0,
+        "max_pending_cache": 0,
+        "max_pending_tasks": 0,
+        "payload_bytes": 0,
+        "max_payload_bytes": 0,
+        "last_payload_bytes": None,
+        "normalized_values": 0,
+        "changed_values": 0,
+        "attribute_only_updates": 0,
+        "dispatcher_listener_count": 0,
+        "max_dispatcher_listener_count": 0,
+        "last_message_ms": None,
+        "last_entity_update_ms": None,
+        "max_entity_update_ms": None,
+        "last_cache_save_ms": None,
+        "timings": {
+            name: _new_timing_stats()
+            for name in (
+                "event_loop_lag",
+                "mqtt_queue_wait",
+                "json",
+                "normalization",
+                "dispatcher",
+                "entity_state_write",
+                "cache_snapshot",
+                "message",
+                "entity_update",
+                "cache_save",
+            )
+        },
+    }
 
 
 class LoRaWANRuntime:
@@ -180,20 +229,14 @@ class LoRaWANRuntime:
         self.protocol_events: deque[dict[str, Any]] = deque(maxlen=250)
         self._downlink_device_contexts: dict[str, tuple[Any, ...]] = {}
         self._config_snapshot = deepcopy(config)
-        self._performance_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
-        self._performance = {
-            "messages": 0,
-            "duplicate_values": 0,
-            "state_update_signals": 0,
-            "entity_updates": 0,
-            "cache_saves": 0,
-            "max_pending_cache": 0,
-            "max_pending_tasks": 0,
-            "last_message_ms": None,
-            "last_entity_update_ms": None,
-            "max_entity_update_ms": None,
-            "last_cache_save_ms": None,
-        }
+        self._dispatcher_listener_counts: dict[str, int] = {}
+        self._performance_enabled = False
+        self._performance_started_at: str | None = None
+        self._performance_duration_seconds = 0
+        self._performance_until: float | None = None
+        self._performance_stop_handle: asyncio.TimerHandle | None = None
+        self._performance_lag_handle: asyncio.TimerHandle | None = None
+        self._performance = _new_performance_stats()
         self._store = Store(
             hass,
             STORAGE_VERSION,
@@ -205,6 +248,160 @@ class LoRaWANRuntime:
     def stopped(self) -> bool:
         """Return whether this runtime has completed its shutdown."""
         return self._stopped
+
+    @callback
+    def enable_performance_diagnostics(
+        self, duration_seconds: int = PERFORMANCE_DIAGNOSTIC_DEFAULT_SECONDS
+    ) -> dict[str, Any]:
+        """Enable bounded performance measurements for a limited time."""
+        duration = min(
+            PERFORMANCE_DIAGNOSTIC_MAX_SECONDS,
+            max(1, int(duration_seconds)),
+        )
+        self.disable_performance_diagnostics(log=False)
+        self._performance = _new_performance_stats()
+        self._performance_enabled = True
+        self._performance_started_at = _utc_now()
+        self._performance_duration_seconds = duration
+        self._performance_until = self.hass.loop.time() + duration
+        self._performance_stop_handle = self.hass.loop.call_later(
+            duration, self._disable_performance_diagnostics
+        )
+        self._schedule_event_loop_lag_probe()
+        _LOGGER.info(
+            "LoRaWAN performance diagnostics enabled for %s seconds (entry=%s)",
+            duration,
+            self.entry.entry_id,
+        )
+        return self.performance_status()
+
+    @callback
+    def disable_performance_diagnostics(self, *, log: bool = True) -> dict[str, Any]:
+        """Disable performance measurements and cancel their timers."""
+        was_enabled = self._performance_enabled
+        self._performance_enabled = False
+        self._performance_until = None
+        if self._performance_stop_handle is not None:
+            self._performance_stop_handle.cancel()
+            self._performance_stop_handle = None
+        if self._performance_lag_handle is not None:
+            self._performance_lag_handle.cancel()
+            self._performance_lag_handle = None
+        if was_enabled and log:
+            _LOGGER.info(
+                "LoRaWAN performance diagnostics disabled (entry=%s)",
+                self.entry.entry_id,
+            )
+        return self.performance_status()
+
+    @callback
+    def _disable_performance_diagnostics(self) -> None:
+        """Stop diagnostics after the requested collection window."""
+        self._performance_stop_handle = None
+        self.disable_performance_diagnostics()
+
+    @callback
+    def _schedule_event_loop_lag_probe(self) -> None:
+        """Schedule one low-frequency event-loop lag measurement."""
+        if not self._performance_enabled or self._stopping or self._stopped:
+            return
+        expected = self.hass.loop.time() + PERFORMANCE_EVENT_LOOP_LAG_INTERVAL
+        self._performance_lag_handle = self.hass.loop.call_at(
+            expected, self._event_loop_lag_probe, expected
+        )
+
+    @callback
+    def _event_loop_lag_probe(self, expected: float) -> None:
+        """Record callback lateness without retaining individual samples."""
+        self._performance_lag_handle = None
+        if not self._performance_enabled or self._stopping or self._stopped:
+            return
+        lag_ms = max(0.0, (self.hass.loop.time() - expected) * 1000)
+        self._record_timing_ms("event_loop_lag", lag_ms)
+        self._schedule_event_loop_lag_probe()
+
+    def add_dispatcher_listener(
+        self, signal: str, listener: Callable[..., Any]
+    ) -> UnsubscribeCallback:
+        """Connect a runtime dispatcher listener and track its bounded count."""
+        from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+        self._dispatcher_listener_counts[signal] = (
+            self._dispatcher_listener_counts.get(signal, 0) + 1
+        )
+        try:
+            unsubscribe = async_dispatcher_connect(self.hass, signal, listener)
+        except Exception:
+            self._dispatcher_listener_counts[signal] -= 1
+            raise
+        removed = False
+
+        def _unsubscribe() -> None:
+            nonlocal removed
+            if removed:
+                return
+            removed = True
+            current = self._dispatcher_listener_counts.get(signal, 0)
+            if current <= 1:
+                self._dispatcher_listener_counts.pop(signal, None)
+            else:
+                self._dispatcher_listener_counts[signal] = current - 1
+            unsubscribe()
+
+        return _unsubscribe
+
+    def write_entity_state(self, entity: Any) -> None:
+        """Write one integration entity state and optionally measure its duration."""
+        if not self._performance_enabled:
+            entity.async_write_ha_state()
+            return
+        started = perf_counter()
+        try:
+            entity.async_write_ha_state()
+        finally:
+            self._performance["entity_state_writes"] += 1
+            self._record_timing("entity_state_write", started)
+
+    def _send_dispatcher(self, signal: str, *args: Any) -> None:
+        """Send one dispatcher signal and measure its synchronous fan-out."""
+        started = perf_counter() if self._performance_enabled else None
+        if self._performance_enabled:
+            listener_count = self._dispatcher_listener_counts.get(signal, 0)
+            self._performance["dispatcher_listener_count"] = listener_count
+            self._performance["max_dispatcher_listener_count"] = max(
+                self._performance["max_dispatcher_listener_count"], listener_count
+            )
+        try:
+            async_dispatcher_send(self.hass, signal, *args)
+        finally:
+            self._record_timing("dispatcher", started)
+
+    def send_dispatcher(self, signal: str, *args: Any) -> None:
+        """Send an integration dispatcher signal through the diagnostics wrapper."""
+        self._send_dispatcher(signal, *args)
+
+    def performance_status(self) -> dict[str, Any]:
+        """Return bounded performance data without payload contents."""
+        remaining = 0
+        if self._performance_enabled and self._performance_until is not None:
+            remaining = max(0, round(self._performance_until - self.hass.loop.time()))
+        metrics = deepcopy(self._performance)
+        for timing in metrics["timings"].values():
+            count = timing["count"]
+            timing["average_ms"] = (
+                round(timing["total_ms"] / count, 3) if count else None
+            )
+        return {
+            "enabled": self._performance_enabled,
+            "started_at": self._performance_started_at,
+            "duration_seconds": self._performance_duration_seconds,
+            "remaining_seconds": remaining,
+            "cache_save_pending": self._cache_save_pending,
+            "cache_save_running": self._cache_save_task is not None,
+            "pending_tasks": self._pending_work_count(),
+            **metrics,
+            "metrics": metrics,
+        }
 
     @callback
     def schedule_entity_update(self, entity_id: str) -> None:
@@ -326,6 +523,7 @@ class LoRaWANRuntime:
         self._stop_task = asyncio.current_task()
         try:
             self._stopping = True
+            self.disable_performance_diagnostics(log=False)
             self.connected = False
             self.uplink_scheduler.stop()
             if self._unsub_offline_timer is not None:
@@ -524,8 +722,7 @@ class LoRaWANRuntime:
 
         for domain, config_key in COMPOSITE_CONFIG_KEYS.items():
             if config_key in changed:
-                async_dispatcher_send(
-                    self.hass,
+                self._send_dispatcher(
                     signal_for_entry(
                         SIGNAL_UPDATE_COMPOSITE_ENTITIES, self.entry.entry_id
                     ),
@@ -636,6 +833,8 @@ class LoRaWANRuntime:
         """Forward one MQTT message from the Paho thread to Home Assistant."""
         if self._stopping or self._stopped or client is not self._mqtt_client:
             return
+        queued_at = perf_counter() if self._performance_enabled else None
+        payload_size = len(msg.payload)
         try:
             payload = msg.payload.decode("utf-8")
         except UnicodeDecodeError as err:
@@ -650,20 +849,39 @@ class LoRaWANRuntime:
             self._async_message_received,
             msg.topic,
             payload,
+            payload_size,
+            queued_at,
         )
 
     @callback
-    def _async_message_received(self, topic: str, raw_payload: str) -> None:
+    def _async_message_received(
+        self,
+        topic: str,
+        raw_payload: str,
+        payload_size: int | None = None,
+        queued_at: float | None = None,
+    ) -> None:
         """Handle one MQTT message."""
         started = perf_counter() if self._performance_enabled else None
         if self._stopping or self._stopped:
             return
+        if queued_at is not None:
+            self._record_timing("mqtt_queue_wait", queued_at)
+        if payload_size is not None and self._performance_enabled:
+            self._performance["payload_bytes"] += payload_size
+            self._performance["max_payload_bytes"] = max(
+                self._performance["max_payload_bytes"], payload_size
+            )
+            self._performance["last_payload_bytes"] = payload_size
+        json_started = perf_counter() if self._performance_enabled else None
         try:
             payload = json.loads(raw_payload)
         except (TypeError, json.JSONDecodeError) as err:
             self.last_error = f"Invalid JSON on {topic}"
             _LOGGER.warning("Ignoring invalid LoRaWAN JSON on %s: %s", topic, err)
             return
+        finally:
+            self._record_timing("json", json_started)
 
         downlink_event = _downlink_event(topic)
         if downlink_event is not None:
@@ -671,20 +889,24 @@ class LoRaWANRuntime:
             return
 
         dev_eui = _payload_dev_eui(topic, payload)
-        normalized = normalize_message(
-            topic,
-            payload,
-            include_raw=(
-                self.create_raw_sensors_for_device(dev_eui)
-                if dev_eui
-                else True
-            ),
-            include_remaining=(
-                self.create_remaining_sensors_for_device(dev_eui)
-                if dev_eui
-                else True
-            ),
-        )
+        normalization_started = perf_counter() if self._performance_enabled else None
+        try:
+            normalized = normalize_message(
+                topic,
+                payload,
+                include_raw=(
+                    self.create_raw_sensors_for_device(dev_eui)
+                    if dev_eui
+                    else True
+                ),
+                include_remaining=(
+                    self.create_remaining_sensors_for_device(dev_eui)
+                    if dev_eui
+                    else True
+                ),
+            )
+        finally:
+            self._record_timing("normalization", normalization_started)
         if normalized is None:
             self.unsupported_message_count += 1
             self.last_error = f"Unsupported LoRaWAN message on {topic}"
@@ -694,6 +916,10 @@ class LoRaWANRuntime:
         self.message_count += 1
         if self._performance_enabled:
             self._performance["messages"] += 1
+            self._performance["normalized_values"] += sum(
+                len(values)
+                for values in (normalized.decoded, normalized.raw, normalized.remaining)
+            )
         self.last_message_at = _utc_now()
         self.last_topic = topic
         network = normalized.attributes.get("network")
@@ -837,8 +1063,7 @@ class LoRaWANRuntime:
         self.last_seen_by_device[device.dev_eui] = self.last_message_at or _utc_now()
         self.device_online_states[device.dev_eui] = True
         if is_new_device:
-            async_dispatcher_send(
-                self.hass,
+            self._send_dispatcher(
                 signal_for_entry(SIGNAL_DEVICE_ADDED, self.entry.entry_id),
                 device.dev_eui,
             )
@@ -903,6 +1128,21 @@ class LoRaWANRuntime:
         previous_device = self.value_devices.get(entity_id)
         is_new = entity_id not in self.values
         changed = is_new or previous_value != value or previous_device != device
+        attribute_only = (
+            not is_new
+            and previous_value is not None
+            and previous_device == device
+            and previous_value.key == value.key
+            and previous_value.name == value.name
+            and previous_value.value == value.value
+            and previous_value.raw_key == value.raw_key
+            and previous_value.attributes != value.attributes
+        )
+        if self._performance_enabled:
+            if changed:
+                self._performance["changed_values"] += 1
+            if attribute_only:
+                self._performance["attribute_only_updates"] += 1
         self.values[entity_id] = value
         self.value_devices[entity_id] = device
 
@@ -911,8 +1151,7 @@ class LoRaWANRuntime:
         if is_new:
             self.entity_platforms[entity_id] = platform
             signal = SIGNAL_ADD_BINARY_SENSOR if platform == "binary_sensor" else SIGNAL_ADD_SENSOR
-            async_dispatcher_send(
-                self.hass,
+            self._send_dispatcher(
                 signal_for_entry(signal, self.entry.entry_id),
                 entity_id,
             )
@@ -920,8 +1159,7 @@ class LoRaWANRuntime:
         elif previous_platform == platform and changed:
             if self._performance_enabled:
                 self._performance["state_update_signals"] += 1
-            async_dispatcher_send(
-                self.hass,
+            self._send_dispatcher(
                 signal_for_entry(SIGNAL_UPDATE_ENTITY, self.entry.entry_id),
                 entity_id,
             )
@@ -1292,8 +1530,7 @@ class LoRaWANRuntime:
             )
         }
         for key in removed_keys:
-            async_dispatcher_send(
-                self.hass,
+            self._send_dispatcher(
                 signal_for_entry(SIGNAL_REMOVE_DOWNLINK_CONTROL, self.entry.entry_id),
                 key,
             )
@@ -1313,15 +1550,13 @@ class LoRaWANRuntime:
                 ):
                     registry.async_remove(entity.entity_id)
         if changed_keys:
-            async_dispatcher_send(
-                self.hass,
+            self._send_dispatcher(
                 signal_for_entry(
                     SIGNAL_UPDATE_DOWNLINK_CONTROLS, self.entry.entry_id
                 ),
             )
         for key in added_keys:
-            async_dispatcher_send(
-                self.hass,
+            self._send_dispatcher(
                 signal_for_entry(SIGNAL_ADD_DOWNLINK_CONTROL, self.entry.entry_id),
                 key,
             )
@@ -1519,6 +1754,7 @@ class LoRaWANRuntime:
     async def async_save_cache(self) -> None:
         """Persist the latest devices and values for restart recovery."""
         started = perf_counter() if self._performance_enabled else None
+        snapshot_started = perf_counter() if self._performance_enabled else None
         # Snapshot while the event loop owns the runtime; Store serializes this
         # independent copy in its executor.
         snapshot = {
@@ -1546,6 +1782,8 @@ class LoRaWANRuntime:
             "offline_since_by_device": dict(self.offline_since_by_device),
             "protocol_events": deepcopy(list(self.protocol_events)),
         }
+        if snapshot_started is not None:
+            self._record_timing("cache_snapshot", snapshot_started)
         await self._store.async_save(
             snapshot
         )
@@ -1579,18 +1817,8 @@ class LoRaWANRuntime:
             "offline_after_hours": self.offline_after_hours,
             "recent_messages": list(self.recent_messages),
             "protocol_events": list(self.protocol_events),
+            "performance": self.performance_status(),
         }
-        if self._performance_enabled:
-            pending_tasks = self._pending_work_count()
-            self._performance["max_pending_tasks"] = max(
-                self._performance["max_pending_tasks"], pending_tasks
-            )
-            status["performance"] = {
-                **self._performance,
-                "cache_save_pending": self._cache_save_pending,
-                "cache_save_running": self._cache_save_task is not None,
-                "pending_tasks": pending_tasks,
-            }
         return status
 
     def _pending_work_count(self) -> int:
@@ -1606,10 +1834,11 @@ class LoRaWANRuntime:
         )
 
     def _record_performance(self, operation: str, started: float | None) -> None:
-        """Log optional timing data without measuring normal operation."""
+        """Record one legacy-compatible operation timing."""
         if started is None:
             return
         elapsed_ms = round((perf_counter() - started) * 1000, 3)
+        self._record_timing_ms(operation, elapsed_ms)
         if operation == "message":
             self._performance["last_message_ms"] = elapsed_ms
         elif operation == "entity_update":
@@ -1624,17 +1853,23 @@ class LoRaWANRuntime:
         elif operation == "cache_save":
             self._performance["last_cache_save_ms"] = elapsed_ms
             self._performance["cache_saves"] += 1
-        _LOGGER.debug(
-            "LoRaWAN performance %s: %.3f ms (entry=%s, values=%d, devices=%d, "
-            "cache_pending=%s, cache_running=%s)",
-            operation,
-            elapsed_ms,
-            self.entry.entry_id,
-            len(self.values),
-            len(self.devices),
-            self._cache_save_pending,
-            self._cache_save_task is not None,
-        )
+
+    def _record_timing(self, operation: str, started: float | None) -> None:
+        """Record a monotonic timing only when the operation was sampled."""
+        if started is None or not self._performance_enabled:
+            return
+        self._record_timing_ms(operation, (perf_counter() - started) * 1000)
+
+    def _record_timing_ms(self, operation: str, elapsed_ms: float) -> None:
+        """Update one bounded timing aggregate."""
+        timing = self._performance["timings"].get(operation)
+        if timing is None:
+            return
+        elapsed = round(max(0.0, elapsed_ms), 3)
+        timing["count"] += 1
+        timing["total_ms"] += elapsed
+        timing["max_ms"] = max(timing["max_ms"], elapsed)
+        timing["last_ms"] = elapsed
 
     def _call_soon_threadsafe(self, callback: Callable[..., Any], *args: Any) -> None:
         """Schedule a paho callback without failing during HA shutdown."""
@@ -1652,26 +1887,30 @@ def add_runtime_listener(
     signal: str,
     entry_id: str,
     add_entity: Callable[[str], None],
+    *,
+    runtime: LoRaWANRuntime | None = None,
 ) -> UnsubscribeCallback:
     """Register a dispatcher listener for this config entry."""
     from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+    def _connect(listener: Callable[..., Any]) -> UnsubscribeCallback:
+        signal_name = signal_for_entry(signal, entry_id)
+        if runtime is not None:
+            return runtime.add_dispatcher_listener(signal_name, listener)
+        return async_dispatcher_connect(hass, signal_name, listener)
 
     if signal == SIGNAL_DEVICE_ADDED:
         @callback
         def _handle_device_add(entity_key: str) -> None:
             add_entity(entity_key)
 
-        return async_dispatcher_connect(
-            hass, signal_for_entry(signal, entry_id), _handle_device_add
-        )
+        return _connect(_handle_device_add)
 
     @callback
     def _handle_add(entity_key: str) -> None:
         add_entity(entity_key)
 
-    return async_dispatcher_connect(
-        hass, signal_for_entry(signal, entry_id), _handle_add
-    )
+    return _connect(_handle_add)
 
 
 def _stop_mqtt_client(client: mqtt_client.Client) -> None:

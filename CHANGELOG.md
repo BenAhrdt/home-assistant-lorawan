@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.68 - 2026-12-29
+
+- Ereignisgesteuerte LoRaWAN-Entitäten verwenden kein redundantes Home-Assistant-
+  Polling mehr. Offline-Erkennung, Availability, Downlink-Rückmeldungen,
+  zusammengesetzte Entitäten, Schedule-Timer und Wiederherstellung bleiben
+  ereignis- bzw. timerbasiert erhalten.
+- Optionale, zeitlich begrenzte Runtime-Diagnose für Event-Loop-Lag, MQTT-
+  Callback-Wartezeit, Payload-Größen, Normalisierung, Dispatcher,
+  Entity-State-Writes und Cache-Snapshot-Dauer ergänzt. Die Diagnose ist
+  standardmäßig deaktiviert und protokolliert keine neuen Payload-Inhalte.
+- Regressionstests für Polling-Deaktivierung, Diagnosemetriken, Thread-/Unload-
+  Verhalten und Home Assistant Core 2026.12.3 mit Python 3.14 ergänzt.
+
 ## 0.1.67 - 2026-12-25
 
 - Das Vicki-Profil enthält jetzt den Downlink-Parameter `ControlRange` mit

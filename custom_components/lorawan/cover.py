@@ -19,7 +19,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
 
 from .composite import setup_dynamic_composed_entities
-from .const import CONF_DEVICE_COVER_ENTITIES, DOMAIN, device_identifier
+from .const import (
+    CONF_DEVICE_COVER_ENTITIES,
+    DOMAIN,
+    SIGNAL_UPDATE_ENTITY,
+    device_identifier,
+    signal_for_entry,
+)
 from .runtime import LoRaWANRuntime
 
 
@@ -45,6 +51,7 @@ class LoRaWANCover(CoverEntity):
     """A cover assembled from uplink states and downlink controls."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
     _attr_device_class = CoverDeviceClass.GARAGE
 
     def __init__(
@@ -147,7 +154,7 @@ class LoRaWANCover(CoverEntity):
         await self._async_press("stop_command_entity_id")
         self._direction = None
         self._target_position = None
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_set_cover_position(self, **kwargs: Any) -> None:
         position = int(kwargs[ATTR_POSITION])
@@ -170,7 +177,7 @@ class LoRaWANCover(CoverEntity):
         if current is not None:
             self._estimated_position = float(current)
         self._target_position = float(position)
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_added_to_hass(self) -> None:
         entity_ids = {
@@ -184,6 +191,12 @@ class LoRaWANCover(CoverEntity):
                     self.hass, entity_ids, self._async_source_changed
                 )
             )
+        self.async_on_remove(
+            self.runtime.add_dispatcher_listener(
+                signal_for_entry(SIGNAL_UPDATE_ENTITY, self.runtime.entry.entry_id),
+                self._async_runtime_state_changed,
+            )
+        )
         if self._has_travel_time():
             self.async_on_remove(
                 async_track_time_interval(
@@ -207,7 +220,7 @@ class LoRaWANCover(CoverEntity):
             or old_state is None
             or old_state.state in {"unknown", "unavailable"}
         ):
-            self.async_write_ha_state()
+            self.runtime.write_entity_state(self)
             return
         active_now = new_state is not None and new_state.state == STATE_ON
         active_before = old_state is not None and old_state.state == STATE_ON
@@ -229,7 +242,13 @@ class LoRaWANCover(CoverEntity):
                 self._target_position = None
             elif active_before:
                 self._start_moving("closing")
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
+
+    @callback
+    def _async_runtime_state_changed(self, entity_key: str) -> None:
+        """Refresh availability when the synthetic device-online value changes."""
+        if entity_key == f"{self.runtime.entry.entry_id}_{self.dev_eui}_device_online":
+            self.runtime.write_entity_state(self)
 
     @callback
     def _async_estimate_position(self, _now) -> None:
@@ -258,7 +277,7 @@ class LoRaWANCover(CoverEntity):
             self._estimated_position = max(0.0, min(100.0, self._estimated_position))
             self._target_position = None
             self._direction = None
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     def _start_moving(self, direction: str) -> None:
         current = self.current_cover_position
@@ -266,7 +285,7 @@ class LoRaWANCover(CoverEntity):
             self._estimated_position = float(current)
         self._target_position = None
         self._direction = direction
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def _async_press(self, key: str) -> None:
         entity_id = self.definition.get(key)

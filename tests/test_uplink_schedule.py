@@ -106,6 +106,7 @@ class BridgeTests(unittest.TestCase):
             devices={"AABB": self.runtime_device},
             downlink_controls={},
             values={},
+            send_dispatcher=lambda *args: None,
         )
         outer = self
         class Store:

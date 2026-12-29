@@ -60,14 +60,14 @@ class LoRaWANLawnMower(LoRaWANCompositeEntity, LawnMowerEntity):
     async def async_start_mowing(self) -> None:
         await self._async_command("start_command_entity_id")
         self._optimistic_activity = LawnMowerActivity.MOWING
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_pause(self) -> None:
         await self._async_command("pause_command_entity_id")
         self._optimistic_activity = LawnMowerActivity.PAUSED
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_dock(self) -> None:
         await self._async_command("dock_command_entity_id")
         self._optimistic_activity = LawnMowerActivity.RETURNING
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

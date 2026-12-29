@@ -76,9 +76,9 @@ class LoRaWANLight(LoRaWANCompositeEntity, LightEntity):
             self._optimistic_brightness = brightness
         await self._async_command("turn_on_command_entity_id", "on")
         self._optimistic_on = True
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._async_command("turn_off_command_entity_id", "off")
         self._optimistic_on = False
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

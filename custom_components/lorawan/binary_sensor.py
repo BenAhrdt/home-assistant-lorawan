@@ -35,7 +35,13 @@ async def async_setup_entry(
         add_entity(entity_key)
 
     entry.async_on_unload(
-        add_runtime_listener(hass, SIGNAL_ADD_BINARY_SENSOR, entry.entry_id, add_entity)
+        add_runtime_listener(
+            hass,
+            SIGNAL_ADD_BINARY_SENSOR,
+            entry.entry_id,
+            add_entity,
+            runtime=runtime,
+        )
     )
 
 

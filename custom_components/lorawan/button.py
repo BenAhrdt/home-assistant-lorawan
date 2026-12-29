@@ -30,8 +30,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         added.discard(key)
         if (entity := entities.pop(key, None)) is not None: hass.async_create_task(entity.async_remove())
     for key in runtime.downlink_controls_for_platform("button"): add(key)
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add))
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add, runtime=runtime
+    ))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove, runtime=runtime
+    ))
 
     added_push_buttons: set[str] = set()
 
@@ -45,7 +49,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for dev_eui in runtime.devices:
         add_push_button(dev_eui)
     entry.async_on_unload(
-        add_runtime_listener(hass, SIGNAL_DEVICE_ADDED, entry.entry_id, add_push_button)
+        add_runtime_listener(
+            hass,
+            SIGNAL_DEVICE_ADDED,
+            entry.entry_id,
+            add_push_button,
+            runtime=runtime,
+        )
     )
 
 
@@ -60,6 +70,7 @@ class LoRaWANNextSendPushButton(ButtonEntity):
     _attr_name = "Next Send Push"
     _attr_icon = "mdi:send"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_should_poll = False
 
     def __init__(self, runtime: LoRaWANRuntime, dev_eui: str) -> None:
         self.runtime = runtime

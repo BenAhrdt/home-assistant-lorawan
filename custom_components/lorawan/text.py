@@ -5,7 +5,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import (
     DOMAIN,
@@ -33,8 +32,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         added.discard(key)
         if (entity := entities.pop(key, None)) is not None: hass.async_create_task(entity.async_remove())
     for key in runtime.downlink_controls_for_platform("text"): add(key)
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add))
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add, runtime=runtime
+    ))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove, runtime=runtime
+    ))
 
     added_device_types: set[str] = set()
 
@@ -48,7 +51,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for dev_eui in runtime.devices:
         add_device_type(dev_eui)
     entry.async_on_unload(
-        add_runtime_listener(hass, SIGNAL_DEVICE_ADDED, entry.entry_id, add_device_type)
+        add_runtime_listener(
+            hass,
+            SIGNAL_DEVICE_ADDED,
+            entry.entry_id,
+            add_device_type,
+            runtime=runtime,
+        )
     )
 
 
@@ -58,7 +67,7 @@ class LoRaWANDownlinkText(LoRaWANDownlinkEntity, TextEntity):
     async def async_set_value(self, value: str) -> None:
         self._send(value)
         self._attr_native_value = value
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
 
 class LoRaWANDeviceTypeText(TextEntity):
@@ -70,6 +79,7 @@ class LoRaWANDeviceTypeText(TextEntity):
     _attr_native_max = 255
     _attr_icon = "mdi:devices"
     _attr_entity_category = EntityCategory.CONFIG
+    _attr_should_poll = False
 
     def __init__(self, runtime: LoRaWANRuntime, dev_eui: str) -> None:
         self.runtime = runtime
@@ -91,12 +101,11 @@ class LoRaWANDeviceTypeText(TextEntity):
 
     async def async_set_value(self, value: str) -> None:
         self.runtime.set_device_type(self.dev_eui, value)
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass,
+            self.runtime.add_dispatcher_listener(
                 signal_for_entry(
                     SIGNAL_UPDATE_DOWNLINK_CONTROLS, self.runtime.entry.entry_id
                 ),
@@ -106,4 +115,4 @@ class LoRaWANDeviceTypeText(TextEntity):
 
     @callback
     def _async_update_device_type(self) -> None:
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

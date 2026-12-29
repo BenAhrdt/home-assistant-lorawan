@@ -52,12 +52,12 @@ class LoRaWANLock(LoRaWANCompositeEntity, LockEntity):
     async def async_lock(self, **kwargs: Any) -> None:
         await self._async_command("lock_command_entity_id", "on")
         self._optimistic_locked = True
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_unlock(self, **kwargs: Any) -> None:
         await self._async_command("unlock_command_entity_id", "off")
         self._optimistic_locked = False
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_open(self, **kwargs: Any) -> None:
         await self._async_command("open_command_entity_id", "on")

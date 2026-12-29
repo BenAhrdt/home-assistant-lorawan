@@ -6,7 +6,6 @@ from homeassistant.core import callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
 
@@ -71,7 +70,9 @@ class UplinkScheduler:
             self.cancel(dev_eui)
 
     def notify(self, dev_eui):
-        async_dispatcher_send(self.hass, SIGNAL, self.runtime.entry.entry_id, dev_eui)
+        self.runtime.send_dispatcher(
+            SIGNAL, self.runtime.entry.entry_id, dev_eui
+        )
 
     @callback
     def observe(self, dev_eui):

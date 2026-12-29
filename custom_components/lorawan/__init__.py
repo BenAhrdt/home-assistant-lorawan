@@ -181,6 +181,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         ),
     )
     websocket_api.async_register_command(hass, _websocket_status)
+    websocket_api.async_register_command(hass, _websocket_performance_diagnostics)
     websocket_api.async_register_command(hass, _websocket_devices)
     websocket_api.async_register_command(hass, _websocket_device_diagnostics)
     websocket_api.async_register_command(hass, _websocket_device_uplinks)
@@ -359,6 +360,54 @@ async def _websocket_status(
         )
 
     connection.send_result(msg["id"], _aggregate_status(statuses))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/performance_diagnostics",
+        vol.Optional("action", default="start"): vol.In({"start", "stop"}),
+        vol.Optional("entry_id"): str,
+        vol.Optional("duration_seconds", default=300): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=3600)
+        ),
+    }
+)
+@websocket_api.async_response
+async def _websocket_performance_diagnostics(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict,
+) -> None:
+    """Enable or disable bounded runtime performance diagnostics."""
+    runtimes = hass.data.get(DOMAIN, {})
+    entry_id = msg.get("entry_id")
+    if entry_id is not None:
+        runtime = runtimes.get(entry_id)
+        if runtime is None:
+            connection.send_error(msg["id"], "not_found", "LoRaWAN-Eintrag nicht gefunden")
+            return
+        selected = [(entry_id, runtime)]
+    else:
+        selected = list(runtimes.items())
+    if not selected:
+        connection.send_error(msg["id"], "not_ready", "LoRaWAN ist nicht bereit")
+        return
+
+    action = msg.get("action", "start")
+    if action == "start":
+        results = [
+            runtime.enable_performance_diagnostics(msg.get("duration_seconds", 300))
+            | {"entry_id": selected_entry_id}
+            for selected_entry_id, runtime in selected
+        ]
+    else:
+        results = [
+            runtime.disable_performance_diagnostics()
+            | {"entry_id": selected_entry_id}
+            for selected_entry_id, runtime in selected
+        ]
+    connection.send_result(msg["id"], {"entries": results})
 
 
 def _aggregate_status(statuses: list[dict]) -> dict:
@@ -906,13 +955,22 @@ async def _websocket_subscribe_devices(
                 },
             )
 
-        unsubscribers.append(
-            async_dispatcher_connect(
-                hass,
-                signal_for_entry(SIGNAL_DEVICE_ADDED, entry.entry_id),
-                async_device_added,
+        runtime = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+        if runtime is not None:
+            unsubscribers.append(
+                runtime.add_dispatcher_listener(
+                    signal_for_entry(SIGNAL_DEVICE_ADDED, entry.entry_id),
+                    async_device_added,
+                )
             )
-        )
+        else:
+            unsubscribers.append(
+                async_dispatcher_connect(
+                    hass,
+                    signal_for_entry(SIGNAL_DEVICE_ADDED, entry.entry_id),
+                    async_device_added,
+                )
+            )
 
     def unsubscribe() -> None:
         for unsub in unsubscribers:

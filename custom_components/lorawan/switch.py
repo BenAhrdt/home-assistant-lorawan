@@ -25,8 +25,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         added.discard(key)
         if (entity := entities.pop(key, None)) is not None: hass.async_create_task(entity.async_remove())
     for key in runtime.downlink_controls_for_platform("switch"): add(key)
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add))
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add, runtime=runtime
+    ))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove, runtime=runtime
+    ))
 
 
 class LoRaWANDownlinkSwitch(LoRaWANDownlinkEntity, SwitchEntity, RestoreEntity):
@@ -45,10 +49,10 @@ class LoRaWANDownlinkSwitch(LoRaWANDownlinkEntity, SwitchEntity, RestoreEntity):
         """Send the enabled state and optimistically update the switch."""
         self._send(True)
         self._attr_is_on = True
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_turn_off(self, **kwargs) -> None:
         """Send the disabled state and optimistically update the switch."""
         self._send(False)
         self._attr_is_on = False
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

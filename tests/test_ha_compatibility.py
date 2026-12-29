@@ -253,7 +253,7 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(hass.http.calls, 1)
         self.assertEqual(len(hass.services.calls), 3)
-        self.assertEqual(ws.call_count, 7)
+        self.assertEqual(ws.call_count, 8)
 
     async def test_setup_failures_are_converted_and_cleaned(self):
         from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
@@ -709,6 +709,55 @@ class HomeAssistantCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity._attr_native_temperature_unit, "°C")
         self.assertNotIn("current_temperature", LoRaWANClimate.__dict__)
         self.assertNotIn("target_temperature", LoRaWANClimate.__dict__)
+
+    async def test_event_driven_entities_disable_core_polling(self):
+        from custom_components.lorawan.binary_sensor import LoRaWANBinarySensor
+        from custom_components.lorawan.button import LoRaWANNextSendPushButton
+        from custom_components.lorawan.climate import LoRaWANClimate
+        from custom_components.lorawan.cover import LoRaWANCover
+        from custom_components.lorawan.downlink_entity import LoRaWANDownlinkEntity
+        from custom_components.lorawan.entity import LoRaWANEntity
+        from custom_components.lorawan.sensor import LoRaWANSensor
+        from custom_components.lorawan.text import LoRaWANDeviceTypeText
+
+        classes = (
+            LoRaWANEntity,
+            LoRaWANSensor,
+            LoRaWANBinarySensor,
+            LoRaWANDownlinkEntity,
+            LoRaWANClimate,
+            LoRaWANCover,
+            LoRaWANDeviceTypeText,
+            LoRaWANNextSendPushButton,
+        )
+        for entity_class in classes:
+            with self.subTest(entity_class=entity_class.__name__):
+                entity = entity_class.__new__(entity_class)
+                self.assertFalse(entity.should_poll)
+
+        from custom_components.lorawan.models import LoRaWANValue
+
+        values = {
+            f"device_{device_index}_value_{value_index}": LoRaWANValue(
+                f"value_{value_index}", f"Value {value_index}", value_index, f"value.{value_index}"
+            )
+            for device_index in range(100)
+            for value_index in range(20)
+        }
+        runtime = SimpleNamespace(
+            entry=SimpleNamespace(entry_id="entry"),
+            get_value=lambda key: values.get(key),
+            get_device=lambda _key: None,
+        )
+        entities = [
+            LoRaWANSensor(runtime, entity_key)
+            for entity_key in values
+        ]
+        self.assertEqual(len(entities), 2000)
+        legacy_state_calculations = len(entities)
+        current_state_calculations = sum(entity.should_poll for entity in entities)
+        self.assertEqual(legacy_state_calculations, 2000)
+        self.assertEqual(current_state_calculations, 0)
 
     async def test_config_flow_tls_test_also_offloads_tls_and_stop(self):
         from custom_components.lorawan import config_flow

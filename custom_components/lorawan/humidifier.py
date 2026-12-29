@@ -94,19 +94,19 @@ class LoRaWANHumidifier(LoRaWANCompositeEntity, HumidifierEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._async_command("turn_on_command_entity_id", "on")
         self._optimistic_on = True
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._async_command("turn_off_command_entity_id", "off")
         self._optimistic_on = False
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_set_humidity(self, humidity: int) -> None:
         await self._async_set_number("target_humidity_command_entity_id", humidity)
         self._optimistic_target = float(humidity)
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_set_mode(self, mode: str) -> None:
         await self._async_select("mode_command_entity_id", mode)
         self._optimistic_mode = mode
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)

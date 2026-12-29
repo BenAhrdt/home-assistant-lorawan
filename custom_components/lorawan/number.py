@@ -30,8 +30,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
     for key in runtime.downlink_controls_for_platform("number"):
         add(key)
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add))
-    entry.async_on_unload(add_runtime_listener(hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_ADD_DOWNLINK_CONTROL, entry.entry_id, add, runtime=runtime
+    ))
+    entry.async_on_unload(add_runtime_listener(
+        hass, SIGNAL_REMOVE_DOWNLINK_CONTROL, entry.entry_id, remove, runtime=runtime
+    ))
 
 
 class LoRaWANDownlinkNumber(LoRaWANDownlinkEntity, NumberEntity, RestoreEntity):
@@ -79,7 +83,7 @@ class LoRaWANDownlinkNumber(LoRaWANDownlinkEntity, NumberEntity, RestoreEntity):
             )
         self._send(normalized)
         self._attr_native_value = normalized
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     @property
     def _decimal_places(self) -> int:

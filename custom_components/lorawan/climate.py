@@ -39,6 +39,7 @@ class LoRaWANClimate(ClimateEntity):
     """A climate entity assembled from uplink and downlink entities."""
 
     _attr_has_entity_name = True
+    _attr_should_poll = False
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
 
     def __init__(
@@ -137,7 +138,7 @@ class LoRaWANClimate(ClimateEntity):
             "number", "set_value", {"entity_id": entity_id, "value": temperature}, blocking=True
         )
         self._optimistic_target = float(temperature)
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Forward a mode change to an optional select or switch downlink."""
@@ -178,7 +179,7 @@ class LoRaWANClimate(ClimateEntity):
             "target_temperature_state_entity_id"
         ):
             self._optimistic_target = None
-        self.async_write_ha_state()
+        self.runtime.write_entity_state(self)
 
     def _numeric_state(self, key: str) -> float | None:
         entity_id = self.definition.get(key)

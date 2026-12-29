@@ -202,20 +202,40 @@ connection changes remain reload-required.
 Raw and remaining payloads are flattened and copied only while the corresponding
 diagnostic is enabled; previously cached diagnostic values remain available.
 
-Cache writes are debounced and use a consistent snapshot. For temporary
-diagnostics, enable debug logging before starting the integration:
+Cache writes are debounced and use a consistent snapshot. Runtime performance
+diagnostics are disabled by default and do not depend on the global logger
+level. An administrator can enable them for a bounded window through the
+WebSocket API:
 
-```yaml
-logger:
-  default: warning
-  logs:
-    custom_components.lorawan.runtime: debug
+```json
+{
+  "id": 1,
+  "type": "lorawan/performance_diagnostics",
+  "action": "start",
+  "entry_id": "<config-entry-id>",
+  "duration_seconds": 300
+}
 ```
 
-The LoRaWAN status response then includes optional timing and queue counters for
-message processing, state-update signals, cache saves, and pending cache work.
-Debug mode is disabled by default and adds no timing measurements in normal
-operation.
+Omitting `entry_id` starts the bounded collection window for all active
+LoRaWAN entries. The maximum duration is one hour. Stop it explicitly with:
+
+```json
+{
+  "id": 2,
+  "type": "lorawan/performance_diagnostics",
+  "action": "stop",
+  "entry_id": "<config-entry-id>"
+}
+```
+
+The regular `lorawan/status` response contains the aggregated measurements and
+the remaining collection time. The new performance fields contain no payload
+contents; the existing `recent_messages` status field remains unchanged. The
+bounded statistics cover event-loop lag, MQTT callback wait time, payload byte counts,
+normalization, JSON parsing, dispatcher fan-out, listener counts, entity state
+writes, changed-value counters, and synchronous cache-snapshot time. Unload
+automatically disables the diagnostics and cancels all diagnostic timers.
 
 ## MQTT Topic Defaults
 
